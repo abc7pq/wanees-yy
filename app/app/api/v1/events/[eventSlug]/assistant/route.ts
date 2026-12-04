@@ -330,6 +330,7 @@ export async function POST(request: Request, context: Context) {
   const category: PlaceCategory | null = resting ? "seating" : isTypedMessage && !typedProposalDecision && !isLostChild(visitorMessage) && !visitBrief
     && !["faq", "help", "schedule", "alternatives", "add", "remove", "swap", "shorten", "move", "opportunity", "explain"].includes(decision.intent)
     && !(decision.intent === "location" && decision.locationId && !detectCategory(originSplit?.targetText ?? visitorMessage))
+    && !(decision.intent === "search" && detailActivityMatch(visitorMessage, site).subject)
     && !namedActivity(visitorMessage, site)
     ? detectCategory(originSplit?.targetText ?? visitorMessage)
     : null;

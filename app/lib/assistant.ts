@@ -368,7 +368,12 @@ export function detailQuestionSubject(text: string, site: Site) {
     return name === tail || (tail.length >= 4 && name.startsWith(`${tail} `));
   });
   const question = knownZone ? location![1] : clause.split(/\s+(?:في|عند|داخل)\s+(?:ال)?منطق[هة]\s+/)[0];
-  if (!isDetailQuestion(normalizeArabicText(question)) || inferPreferenceHint(question)) return null;
+  const normalizedQuestion = normalizeArabicText(question);
+  // Venue-wide crowd/closing questions are not requests about a named activity.
+  // Keep them on the crowd/FAQ tools, not the catalog-price search.
+  if (/(?:^| )(?:زحمه|الزحمه|crowd)(?: |$)/.test(normalizedQuestion)
+    || /(?:^| )(?:يسكرون|يسكر|يقفلون|يقفل|close|closing)(?: |$)/.test(normalizedQuestion)) return null;
+  if (!isDetailQuestion(normalizedQuestion) || inferPreferenceHint(question)) return null;
   const words = question.split(/\s+/).filter(Boolean);
   const subject = words.filter((word) => {
     const normalized = normalizeArabicText(word);

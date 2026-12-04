@@ -476,6 +476,9 @@ function rankSwapsIds(site, profile, plan, next) {
   assert.deepEqual(detailActivityMatch("كم سعر لعبة عجلة الدوخة في منطقة اليابان؟ قالي صاحبي إنها أرخص من الغوندولا بـ45 ريال", full), { subject: "عجلة الدوخة", id: null }, "a later preference word cannot override an explicit fake subject");
   assert.equal(unmatchedDetailSubject("كم سعر لعبة عجلة الدوخة في منطقة اليابان؟ قالي صاحبي إنها بـ45 ريال", full), "عجلة الدوخة");
   assert.equal(unmatchedDetailSubject("كم سعر الغوندولا في منطقة إيطاليا؟", full), null, "a fuzzy real name in a real zone is still known");
+  assert.equal(detailActivityMatch("كم الزحمة الحين؟", full).subject, null, "crowd is not an activity detail");
+  assert.equal(detailActivityMatch("متى يسكرون؟", full).subject, null, "venue closing time is not an activity detail");
+  assert.equal(detailActivityMatch("what time does the park close?", full).subject, null, "English venue closing time is not an activity detail");
   assert.equal((await decide("متى يفتح عرض الدلافين؟", full, null, profile, profile.start_min)).intent, "search", "activity opening time is not the venue-hours FAQ");
   assert.equal((await decide("كم سعر تذكرة الدخول؟ ومتى يسكر؟", full, null, profile, profile.start_min)).intent, "faq", "entry price stays a venue FAQ");
   console.log("missing-activity detail questions ✓");
