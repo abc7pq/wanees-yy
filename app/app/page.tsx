@@ -238,7 +238,7 @@ export default function Home() {
               <BrandLogo height={48} wordmark label="" />
             </a>
             <p>المرشد الذكي لزوار الفعاليات والمواسم<br />الأسعار والأوقات من كتالوج الفعالية المنشور، والزحام في المعاينة محاكاة.{isFeatureEnabled(FEATURE_FLAGS.prototypeScenarios) && " نموذج أولي: ما ينقص الكتالوج يُستكمل ببيانات تجريبية."}</p>
-            <a href="https://github.com/abc7pq/wanees_platform" className={styles.repoLink}>مستودع المشروع <Arrow direction="↗" /></a>
+            <a href="https://github.com/abc7pq/wanees-yy" className={styles.repoLink}>مستودع المشروع <Arrow direction="↗" /></a>
           </div>
           <div className={styles.footerBottom}>
             <span>© ونيس <bdi>WANEES</bdi></span>

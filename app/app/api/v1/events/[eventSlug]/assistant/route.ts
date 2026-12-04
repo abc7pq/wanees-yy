@@ -12,12 +12,14 @@ import {
   decide,
   findActivityTarget,
   isLostChild,
+  isMedicalDistress,
+  normalizeArabicText,
   isProposalDecisionMessage,
   arabicYears,
   namedActivity,
   isRecommendationQuery,
   listAlternatives,
-  unmatchedDetailSubject,
+  detailActivityMatch,
   upcomingSchedule,
   venueFaqTopics,
   namedDirectionTargets,
@@ -230,14 +232,17 @@ export async function POST(request: Request, context: Context) {
   // V9.1 (the meaning before the words): «المطعم غالي» is a request for a cheaper one, «عيالي طفشوا» for
   // something livelier, «بعيد» for something closer. The engine works on the plain request; the visitor's
   // own words are what the conversation log keeps.
-  const implied = parsed.data.message ? impliedRequest(saidMessage, site, currentPlan, nowMin, focusActivityId ?? persistedContext?.lastSuggestedActivityId) : null;
+  // Symptoms are classified from the visitor's actual words, before an implied complaint
+  // («بعيد» → «أبي شي أقرب») can replace them with a harmless search request.
+  const medicalDistress = isMedicalDistress(saidMessage);
+  const implied = parsed.data.message && !medicalDistress ? impliedRequest(saidMessage, site, currentPlan, nowMin, focusActivityId ?? persistedContext?.lastSuggestedActivityId) : null;
   const visitorMessage = implied?.message ?? saidMessage;
   // A suggestion WANEES made is waiting for an answer: a short yes adds it, a short no is remembered.
   const pendingOpportunityId = persistedContext?.lastOpportunityId && site.activities.has(persistedContext.lastOpportunityId) ? persistedContext.lastOpportunityId : null;
   // V9.4: the map and directions are understood on their own, before anything else is read into the
   // sentence: an origin and a destination, the next stop of the plan, the whole route, or just the map.
-  const navRequest = parsed.data.message ? parseNavigation(saidMessage, site, { plan: currentPlan, nowMin, focusId: focusItem }) : null;
-  const opportunityAnswer = pendingOpportunityId && parsed.data.message && !activePendingChange && !navRequest ? shortAnswer(saidMessage) : null;
+  const navRequest = parsed.data.message && !medicalDistress ? parseNavigation(saidMessage, site, { plan: currentPlan, nowMin, focusId: focusItem }) : null;
+  const opportunityAnswer = !medicalDistress && pendingOpportunityId && parsed.data.message && !activePendingChange && !navRequest ? shortAnswer(saidMessage) : null;
   if (persistedContext?.lastOpportunityId) {
     // Answered or not, the question is asked once: the next message closes it. «لا لا، أبي شي أرخص»
     // refuses it and asks for something else: the refusal is remembered, and the rest is a new request.
@@ -255,7 +260,7 @@ export async function POST(request: Request, context: Context) {
   const previousAssistantTurn = [...history].reverse().find((turn) => turn.role === "assistant")?.text;
   // «اعتمده» typed in the chat: a proposal is accepted only from its card (the replan route checks it
   // is still open). Answer deterministically from the stored state, and never search for «اقتراح».
-  const typedProposalDecision = channel !== "call" && !activePendingChange && !opportunityAnswer && isProposalDecisionMessage(visitorMessage);
+  const typedProposalDecision = !medicalDistress && channel !== "call" && !activePendingChange && !opportunityAnswer && isProposalDecisionMessage(visitorMessage);
   const openProposal = typedProposalDecision
     ? await prisma.itinerary.findFirst({
       where: { sessionId: session.id, eventId: session.eventId, status: "proposed", OR: [{ proposalExpiresAt: null }, { proposalExpiresAt: { gt: new Date() } }] },
@@ -706,11 +711,11 @@ export async function POST(request: Request, context: Context) {
     // متابعة مثل «وكم سعرها؟» بعد ترشيح: النشاط المرشح سابقًا يتصدر النتائج.
     const asksDetail = /سعر|بكم|كم|متى|موعد|مواعيد|مد[ته]|عمر|يفتح|يبدا|يبدأ|price|when|how much|cost/i.test(visitorMessage);
     // «متى يفتح عرض الدلافين؟» is the dolphinarium: the same approximate match the directions tool uses.
-    const namesActivity = findActivityTarget(visitorMessage, site, null, nowMin, null, new Set(site.activities.keys()))
-      ?? (asksDetail ? fuzzyActivityTarget(visitorMessage, site) : null);
-    // «كم سعر الغواصة؟» in an event with no submarine: say so, and never price a different activity —
-    // not even the last suggestion, which only a real follow-up («وكم سعرها؟») refers back to.
-    const missingSubject = namesActivity ? null : unmatchedDetailSubject(visitorMessage, site);
+    const detail = asksDetail ? detailActivityMatch(visitorMessage, site) : null;
+    const namesActivity = detail?.subject
+      ? detail.id
+      : findActivityTarget(visitorMessage, site, null, nowMin, null, new Set(site.activities.keys()));
+    const missingSubject = detail?.subject && !namesActivity ? detail.subject : null;
     const followUpId = asksDetail && !missingSubject ? namesActivity ?? storedContext?.lastSuggestedActivityId : undefined;
     const focus = followUpId ? site.activities.get(followUpId) : undefined;
     const searchResults = focus
@@ -991,9 +996,23 @@ export async function POST(request: Request, context: Context) {
     answer = lines.join(" ");
     assistantResultType = "ANSWER";
   } else if (decision.intent === "help") {
+    // Medical distress names a published first-aid point, without inventing a nearest distance;
+    // the visitor reads the deterministic reply on a phone while the handoff is saved.
+    const firstAid = [...site.locations.values()].find((location) => location.status === "open"
+      && location.aliases?.some((alias) => /اسعاف|عياده|طواري|ممرض|first aid|clinic|medical/i.test(normalizeArabicText(alias))));
+    if (isMedicalDistress(visitorMessage) && firstAid) sources = [sourceForLocation(firstAid, site, session.catalogVersionId)];
+    const aidLabel = firstAid ? `«${firstAid.label}»` : null;
     answer = isLostChild(visitorMessage)
       ? "توجّه الآن لأقرب موظف أمن أو نقطة معلومات وأعطهم وصف الطفل ولبسه. رفعت بلاغك لغرفة العمليات كأولوية."
-      : "أفهم أن عندك مشكلة. رفعت طلبك للمشغّل مع إخفاء بيانات الاتصال الحساسة، وبيتابعونه من غرفة العمليات.";
+      : isMedicalDistress(visitorMessage)
+        ? language === "fr"
+          ? `Demandez une aide médicale maintenant. En cas de douleur thoracique ou de difficulté à respirer, appelez les secours immédiatement et contactez un agent de sécurité. ${aidLabel ? `Point de premiers secours répertorié : ${aidLabel}. ` : ""}Une demande d'aide a été enregistrée; n'attendez pas sa réponse pour appeler les secours.`
+          : language === "ur"
+            ? `فوراً طبی مدد طلب کریں۔ سینے میں درد یا سانس لینے میں دشواری ہو تو فوراً ایمرجنسی سروسز کو کال کریں اور سکیورٹی اہلکار سے مدد مانگیں۔ ${aidLabel ? `درج شدہ طبی امداد کا مقام: ${aidLabel}۔ ` : ""}عملے کو مدد کی درخواست درج کر دی گئی ہے؛ اس کے جواب کا انتظار نہ کریں۔`
+            : language === "en"
+              ? `Get medical help now. For chest pain or trouble breathing, call emergency services immediately and ask a nearby security officer. ${aidLabel ? `Listed first-aid point: ${aidLabel}. ` : ""}A request for staff help was recorded; don't wait for their reply before calling for help.`
+              : `اطلب مساعدة طبية الآن. إذا فيه ألم صدر أو صعوبة تنفس، اتصل بالطوارئ فورًا واطلب أقرب موظف أمن. ${aidLabel ? `نقطة الإسعاف المسجّلة عندي ${aidLabel}. ` : ""}سجّلت طلب مساعدة للمشغّل، ولا تنتظر رده قبل طلب الإسعاف.`
+        : "أفهم أن عندك مشكلة. رفعت طلبك للمشغّل مع إخفاء بيانات الاتصال الحساسة، وبيتابعونه من غرفة العمليات.";
     assistantResultType = "HANDOFF";
   } else if (decision.intent === "opportunity") {
     const refused = opportunityAnswer === "no" && pendingOpportunityId ? site.activities.get(pendingOpportunityId) : null;

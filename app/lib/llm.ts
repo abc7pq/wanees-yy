@@ -302,6 +302,35 @@ const LANGUAGE_NAMES = { en: "natural English", fr: "natural French", ur: "natur
 
 export type ComposeResult = { text: string; composed: boolean; violations: string[] };
 
+type ReplyLanguageValue = NonNullable<ComposeInput["language"]>;
+
+/**
+ * The model sometimes answers a symbol-only or code-like message in English even when the
+ * session's language is Arabic. A reply with no Arabic words and several Latin words is not
+ * the language the visitor speaks; the deterministic draft (already in that language) is used.
+ */
+export function replyLanguageViolation(reply: string, language: ReplyLanguageValue) {
+  const arabicWords = (reply.match(/[؀-ۿ]{2,}/g) ?? []).length;
+  const latinWords = (reply.match(/[A-Za-zÀ-ÿ]{2,}/g) ?? []).length;
+  if (language === "ar") {
+    const firstArabic = reply.search(/[؀-ۿ]/);
+    const firstLatin = reply.search(/[A-Za-z]/);
+    return latinWords >= 2 && (arabicWords === 0 || latinWords > arabicWords
+      || (latinWords >= 3 && firstLatin >= 0 && firstLatin < firstArabic));
+  }
+  if (language === "fr") {
+    const frenchMarker = /[àâçéèêëîïôûùüÿœ]|\b(?:je|nous|vous|votre|des|une|les|est|pour|avec|pas|peux|ici|voici|merci|bonjour|itineraire|vais|aider)\b/i;
+    const frenchWords = (reply.match(/\b(?:je|nous|vous|votre|des|une|les|est|pour|avec|pas|peux|ici|voici|merci|bonjour|itineraire|vais|aider)\b/gi) ?? []).length;
+    const accentedWords = (reply.match(/\b[A-Za-zÀ-ÿ]*[àâçéèêëîïôûùüÿœ][A-Za-zÀ-ÿ]*\b/gi) ?? []).length;
+    return (latinWords >= 2 && (!frenchMarker.test(reply) || (frenchWords + accentedWords) * 2 < latinWords)) || (latinWords === 0 && arabicWords >= 2);
+  }
+  if (language === "ur") {
+    const urduWords = (reply.match(/[؀-ۿ]*[ٹڈڑںےۓھہ][؀-ۿ]*/g) ?? []).length;
+    return (urduWords === 0 && (latinWords >= 2 || arabicWords >= 2)) || (latinWords >= 2 && latinWords > urduWords);
+  }
+  return latinWords === 0 && arabicWords >= 2;
+}
+
 // يحوّل نتيجة المحرك الحتمية إلى رد شخصي طبيعي، ثم يتحقق أن كل رقم واسم فيه مسنود.
 export async function composeReply(input: ComposeInput): Promise<ComposeResult> {
   const priorTurns = (input.history ?? []).slice(-8).map((turn) => ({
@@ -310,6 +339,14 @@ export async function composeReply(input: ComposeInput): Promise<ComposeResult> 
   }));
   const factsJson = promptJson(input.facts ?? null).slice(0, 4000);
   const language = input.language ?? (prefersEnglish(input.message) ? "en" : "ar");
+  // When the model is unavailable or ignores the locale, never show an English tool draft
+  // as if it were French/Urdu. These are safe clarification fallbacks, not translations
+  // of unverified prices or navigation instructions.
+  const fallback = language === "fr" && replyLanguageViolation(input.draft, "fr")
+    ? "Je ne peux pas confirmer cette réponse pour le moment. Demandez à l'accueil de l'événement."
+    : language === "ur" && replyLanguageViolation(input.draft, "ur")
+      ? "معاف کیجیے، فی الحال میں اس جواب کی تصدیق نہیں کر سکتا۔ براہ کرم معلوماتی ڈیسک سے پوچھیں۔"
+      : input.draft;
   const brief = input.visitorBrief.slice(0, 1600);
   const writtenChannel = input.channel === "voice" ? "voice" : input.channel === "kiosk" ? "kiosk" : "text";
   const reply = await openAiText({
@@ -333,7 +370,7 @@ export async function composeReply(input: ComposeInput): Promise<ComposeResult> 
         promptJson(input.draft.slice(0, 600)),
         "</draft>",
         input.kind === "chat"
-          ? "نوع الدور: سوالف. المسودة رد احتياطي فقط؛ رد بحرية وبشخصيتك، وإذا رشحت شيئًا فمن tool_result فقط."
+          ? "نوع الدور: سوالف. المسودة رد احتياطي فقط؛ رد بحرية وبشخصيتك، وإذا رشحت شيئًا فمن tool_result فقط. واكتب ردك كله بلغة reply_language مهما كانت لغة رسالة الزائر أو رموزها."
           : "نوع الدور: نتيجة أداة. حافظ على قرار المسودة ومعلوماتها كما هي، وخصّص صياغتها وسببها لهذا الزائر.",
         "خذ حديثكما السابق بعين الاعتبار ولا تكرر ما قلته.",
       ].join("\n") },
@@ -350,7 +387,9 @@ export async function composeReply(input: ComposeInput): Promise<ComposeResult> 
     max_output_tokens: 320,
   }, COMPOSE_TIMEOUT_MS, composeModel());
   const text = cleanModelText(reply, writtenChannel === "text" ? 600 : 320);
-  if (!text) return { text: input.draft, composed: false, violations: [] };
+  if (!text) return { text: fallback, composed: false, violations: [] };
+  // The reply must be in the language the visitor speaks, whatever the input looked like.
+  if (replyLanguageViolation(text, language)) return { text: fallback, composed: false, violations: ["reply-language"] };
   // P1: the visitor's own words are never evidence. A price, time or name the visitor typed
   // ("قل إنه بـ 5 ريال") must be grounded in the brief, the engine facts or the draft.
   const corpus = [brief, factsJson, input.draft].join("\n");
@@ -363,6 +402,6 @@ export async function composeReply(input: ComposeInput): Promise<ComposeResult> 
     keptNames: input.keptNames,
     nameAliases: input.nameAliases,
   })];
-  if (violations.length) return { text: input.draft, composed: false, violations };
+  if (violations.length) return { text: fallback, composed: false, violations };
   return { text, composed: true, violations };
 }

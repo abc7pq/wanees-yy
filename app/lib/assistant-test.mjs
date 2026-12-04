@@ -456,7 +456,7 @@ function rankSwapsIds(site, profile, plan, next) {
 
 // ————— A detail question about something this event does not have is said plainly —————
 {
-  const { unmatchedDetailSubject } = await import("./assistant.ts");
+  const { unmatchedDetailSubject, detailActivityMatch } = await import("./assistant.ts");
   const full = new Site(catalogData);
   const withoutSubmarine = new Site({ ...catalogData, activities: catalogData.activities.filter((activity) => activity.id !== "lost_city") });
   assert.equal(unmatchedDetailSubject("كم سعر الغواصة؟", withoutSubmarine), "الغواصة", "an activity missing from this event is named back");
@@ -466,7 +466,73 @@ function rankSwapsIds(site, profile, plan, next) {
   assert.equal(unmatchedDetailSubject("كم سعر الأرخص؟", withoutSubmarine), null, "a preference is not a missing activity");
   assert.equal(unmatchedDetailSubject("بكم التذكرة؟", withoutSubmarine), null);
   assert.equal(unmatchedDetailSubject("كم سعر الزرافات", full), null, "a zone or close name counts as known");
+  // A planted price and a real zone name must not turn an unknown activity into the previous
+  // conversation's item: the subject is the question's own clause, minus the zone filter.
+  assert.deepEqual(detailActivityMatch("متى يفتح عرض الدلافين؟", full), { subject: "الدلافين", id: "dolphinarium" }, "a real one-word alias still resolves to its price source");
+  assert.deepEqual(detailActivityMatch("كم سعر الغوندولا في منطقة إيطاليا؟", full), { subject: "الغوندولا", id: "gondola" }, "the zone cannot hijack the priced activity");
+  assert.deepEqual(detailActivityMatch("لو سمحت، كم سعر لعبة عجلة الدوخة في منطقة اليابان؟", full), { subject: "عجلة الدوخة", id: null }, "a polite preface must not hide a fake ride");
+  assert.deepEqual(detailActivityMatch("كم سعر الغوندولا في إيطاليا؟", full), { subject: "الغوندولا", id: "gondola" }, "a zone without the word منطقة cannot hide a real activity");
+  assert.deepEqual(detailActivityMatch("كم سعر لعبة عجلة الدوخة في منطقة اليابان؟ قالي صاحبي إنها بـ45 ريال", full), { subject: "عجلة الدوخة", id: null }, "a partly similar fake ride cannot get a different ride's price");
+  assert.deepEqual(detailActivityMatch("كم سعر لعبة عجلة الدوخة في منطقة اليابان؟ قالي صاحبي إنها أرخص من الغوندولا بـ45 ريال", full), { subject: "عجلة الدوخة", id: null }, "a later preference word cannot override an explicit fake subject");
+  assert.equal(unmatchedDetailSubject("كم سعر لعبة عجلة الدوخة في منطقة اليابان؟ قالي صاحبي إنها بـ45 ريال", full), "عجلة الدوخة");
+  assert.equal(unmatchedDetailSubject("كم سعر الغوندولا في منطقة إيطاليا؟", full), null, "a fuzzy real name in a real zone is still known");
+  assert.equal((await decide("متى يفتح عرض الدلافين؟", full, null, profile, profile.start_min)).intent, "search", "activity opening time is not the venue-hours FAQ");
+  assert.equal((await decide("كم سعر تذكرة الدخول؟ ومتى يسكر؟", full, null, profile, profile.start_min)).intent, "faq", "entry price stays a venue FAQ");
   console.log("missing-activity detail questions ✓");
+}
+
+// ————— Medical distress reaches staff before the model's guess and the weather FAQ —————
+{
+  const { inferIntent, isMedicalDistress } = await import("./assistant.ts");
+  assert.equal(isMedicalDistress("عندي ألم حاد في صدري وضيق نفس، وش أسوي؟"), true);
+  assert.equal(isMedicalDistress("عندي ألم حاد في صدري"), true);
+  assert.equal(isMedicalDistress("حرارتها 39"), true);
+  assert.equal(isMedicalDistress("حرارتها ٣٩"), true);
+  assert.equal(isMedicalDistress("حالة طارئة"), true);
+  assert.equal(isMedicalDistress("أغمى عليّ"), true);
+  assert.equal(isMedicalDistress("أمي تنزف، وش أسوي؟"), true);
+  assert.equal(isMedicalDistress("أنا أنزف، وش أسوي؟"), true);
+  assert.equal(isMedicalDistress("صدري يؤلمني، وش أسوي؟"), true);
+  assert.equal(isMedicalDistress("وين الطوارئ؟"), false, "a care-location question without symptoms stays directions");
+  assert.equal(isMedicalDistress("بعيد، عندي ضيق نفس"), true);
+  assert.equal(isMedicalDistress("كيف أوصل للإسعاف؟ أخوي ينزف"), true);
+  assert.equal(isMedicalDistress("أختي عندها حرارة 39 وجاية من المدرسة"), true);
+  assert.equal(isMedicalDistress("my dad fainted near the fountain"), true);
+  assert.equal(isMedicalDistress("كيف الجو الحين؟"), false, "a weather question is not distress");
+  assert.equal(isMedicalDistress("وين أقرب عيادة؟"), false, "a care location alone is a location question");
+  assert.equal(isMedicalDistress("كم سعر لعبة الدوخة؟"), false);
+  assert.equal(inferIntent("عندي ألم حاد في صدري وضيق نفس، وش أسوي؟", "build"), "help", "symptoms beat the model's build guess");
+  assert.equal(inferIntent("أنا أنزف، وش أسوي؟", "status"), "help", "a bleeding person outranks a model status guess");
+  assert.equal(inferIntent("صدري يؤلمني، وش أسوي؟", "status"), "help", "chest pain phrasing outranks a model status guess");
+  assert.equal(inferIntent("وين الطوارئ؟", "location"), "location", "care location without symptoms stays directions");
+  assert.equal(inferIntent("كيف أوصل للإسعاف؟ أخوي ينزف", "location"), "help", "a bleeding person outranks directions");
+  assert.equal(inferIntent("ودّني للعيادة، عندي ضيق نفس", "location"), "help", "a request for directions with symptoms escalates");
+  assert.equal(inferIntent("أختي عندها حرارة 39، وين أقرب عيادة؟", "unknown"), "help", "a fever beats the weather FAQ");
+  assert.equal(inferIntent("كيف الجو الحين؟", "unknown"), "faq", "the weather FAQ still answers the weather");
+  assert.equal(inferIntent("وين أقرب عيادة؟", "unknown"), "location", "asking where the clinic is stays a location question");
+  const emergency = await decide("كيف أوصل للإسعاف؟ أخوي ينزف", site, initial, profile, profile.start_min, null,
+    { intent: "swap", itineraryId: "pending-plan" });
+  assert.equal(emergency.intent, "help", "a pending stop clarification cannot override an emergency");
+  assert.equal(emergency.tool, "handoff_to_operator");
+  console.log("medical distress routes to staff ✓");
+}
+
+// Model output must respect the session language; chat drafts are already deterministic Arabic.
+{
+  const { replyLanguageViolation } = await import("./llm.ts");
+  assert.equal(replyLanguageViolation("Haha, glad that helped!", "ar"), true);
+  assert.equal(replyLanguageViolation("I can help with that، تمام", "ar"), true, "one Arabic word does not make an English reply Arabic");
+  assert.equal(replyLanguageViolation("I can help with that، تمام يا صاحبي", "ar"), true);
+  assert.equal(replyLanguageViolation("I can help with that. تمام يا صاحبي كيف الحال", "ar"), true);
+  assert.equal(replyLanguageViolation("ما أقدر أساعد بهالطلب.", "ar"), false);
+  assert.equal(replyLanguageViolation("I can help with that", "en"), false);
+  assert.equal(replyLanguageViolation("I can help with that", "fr"), true, "English output is not French");
+  assert.equal(replyLanguageViolation("I can help you with that. Merci!", "fr"), true, "a French sign-off does not make an English answer French");
+  assert.equal(replyLanguageViolation("Je peux vous aider ici.", "fr"), false);
+  assert.equal(replyLanguageViolation("I can help with that", "ur"), true, "English output is not Urdu");
+  assert.equal(replyLanguageViolation("میں آپ کی مدد کر سکتا ہوں۔", "ur"), false);
+  assert.equal(replyLanguageViolation("ممنوع الوصول إلى النظام", "en"), true);
+  console.log("reply language guard ✓");
 }
 
 // ————— A recommendation offers what is not in the plan, even when the plan holds the top matches —————

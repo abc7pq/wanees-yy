@@ -65,6 +65,8 @@ assert.equal(detectReplyLanguage("ابي VR"), "ar");
 assert.equal(detectReplyLanguage("where are the restrooms?"), "en");
 assert.equal(detectReplyLanguage("ok", "en"), "en");
 assert.equal(detectReplyLanguage("👍", "en"), "en");
+assert.equal(detectReplyLanguage("😅😂👍", "ar"), "ar", "emoji preserve the session language");
+assert.equal(detectReplyLanguage("' OR '1'='1 --; DROP TABLE users; --", "ar"), "ar", "SQL/code is not a switch to English");
 assert.equal(detectReplyLanguage("تمام", "en"), "ar");
 assert.equal(detectReplyLanguage("Où sont les toilettes s'il vous plaît"), "fr");
 assert.equal(detectReplyLanguage("مجھے کھانا چاہیے کہاں ہے"), "ur");

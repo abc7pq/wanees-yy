@@ -76,8 +76,12 @@ export function detectReplyLanguage(message: string, current: ReplyLanguage | nu
     // An Arabic sentence with an English word in it stays Arabic.
     return latinLetters > arabicLetters * 2 && words >= 3 ? latinLanguage(text) : "ar";
   }
-  if (latinLetters >= 3 && words >= 2) return latinLanguage(text);
-  // One word, digits or emoji: keep the current language.
+  // SQL/code fragments and injection strings are not a language switch: Latin symbols with
+  // SQL keywords (' OR '1'='1) must not turn an Arabic session into English replies.
+  const sqlTokens = (text.match(/\b(?:or|and|select|drop|insert|union|update|delete|table|from|where|into|values)\b/gi) ?? []).length;
+  const codeSymbols = (text.match(/[;='`]|--/g) ?? []).length;
+  if (latinLetters >= 3 && words >= 2 && !(sqlTokens >= 2 && codeSymbols >= 1)) return latinLanguage(text);
+  // One word, digits, emoji or code: keep the current language.
   return current ?? "ar";
 }
 

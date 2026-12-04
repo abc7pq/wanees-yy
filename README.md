@@ -16,7 +16,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/abc7pq/wanees_platform/actions/workflows/ci.yml"><img src="https://github.com/abc7pq/wanees_platform/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/abc7pq/wanees-yy/actions/workflows/ci.yml"><img src="https://github.com/abc7pq/wanees-yy/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <img src="https://img.shields.io/badge/Node.js-26-8e2bff" alt="Node.js 26">
   <img src="https://img.shields.io/badge/Next.js-15-4a05a6" alt="Next.js 15">
   <img src="https://img.shields.io/badge/PostgreSQL-16-0066ff" alt="PostgreSQL 16">
@@ -118,8 +118,8 @@ The planner (`app/engine/route.ts`) and the shared domain services in `packages/
 You need **Node.js 26** (`.nvmrc`) and **PostgreSQL 16+** (local, or `docker compose up -d postgres`).
 
 ```bash
-git clone https://github.com/abc7pq/wanees_platform.git
-cd wanees_platform
+git clone https://github.com/abc7pq/wanees-yy.git
+cd wanees-yy
 
 # Install, write the local env files, create + migrate + seed the database.
 # The OpenAI key is optional: planning works without it.

@@ -41,7 +41,7 @@ info:
     * `clock` explains which minute the engine considers "now" and whether the venue is open.
   contact:
     name: WANEES backend
-    url: https://github.com/abc7pq/wanees_platform
+    url: https://github.com/abc7pq/wanees-yy
 tags:
   - name: Session
     description: Visitor session lifecycle and identity.

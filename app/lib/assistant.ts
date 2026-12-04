@@ -2,6 +2,9 @@ import { parseCommand, type ChatAction } from "./llm.ts";
 import { partySize, pickSwap, rankSwaps, replan } from "../engine/route.ts";
 import { Site } from "../engine/site.ts";
 import { containsLocationPhrase, normalizeArabicText } from "../engine/text.ts";
+import { fuzzyActivityTarget } from "./walking-brief.ts";
+
+export { normalizeArabicText };
 import type { Activity, Catalog, CrowdEvent, Itinerary, Profile, Stop } from "../engine/types.ts";
 import type { Location } from "../engine/types.ts";
 import { endMin } from "../engine/types.ts";
@@ -209,6 +212,33 @@ export function isLostChild(text: string) {
   return LOST_CHILD_PHRASES.some((phrase) => command.includes(phrase));
 }
 
+/**
+ * Distress that needs people, not a plan: a symptom in the visitor's own words must reach the staff
+ * handoff before the model's guess («وش أسوي؟» reads as build) and before the weather FAQ
+ * («حرارة» is a temperature word). Care words alone («وين أقرب عيادة؟») stay a location question —
+ * the first-aid service matches by alias; only distress is escalated.
+ */
+const MEDICAL_DISTRESS_PATTERNS: RegExp[] = [
+  /الم(?: (?:حاد|شديد|قوي|مفاجئ))?(?: في)? (?:صدري|الصدر|قلبي|القلب|بطني|البطن|راسي|الراس)/,
+  /ضيق (?:في )?(?:نفس|التنفس)/,
+  /ما اقدر اتنفس|ما يقدر يتنفس|ما تقدر تتنفس/,
+  /(?:عندي|عنده|عندها|عندنا|معي|معه|معها) حراره/,
+  /حراره (?:عاليه|شديده|3[89]|4[0-2])|حرارته [34]\d|حرارتها [34]\d/,
+  /(?:^| )ا?نزف(?: |$)|(?:^| )تنزف(?: |$)|نزيف|ينزف|اغماء|اغمي علي|اغمي عليه|مغمي عليه|فقد الوعي|غايب عن الوعي/,
+  /صدري (?:يؤلمني|يولمني|يوجعني)|(?:الم|وجع) بصدري|قلبي يوجعني/,
+  /تسمم|حساسيه شديده|اختنق|اختناق|مخنوق/,
+  /انكسرت (?:يدي|يده|رجلي|رجله)|كسر في/,
+  /حاله طاريه|(?:عندي|عنده|عندها|معي) (?:حاله )?طواري/,
+  /chest pain|can'?t breathe|shortness of breath|medical emergency|high fever|severe allergic|fainted|unconscious|bleeding|not breathing/i,
+];
+
+export function isMedicalDistress(text: string) {
+  const command = normalizeArabicText(text)
+    .replace(/[٠-٩]/g, (digit) => String(digit.charCodeAt(0) - 0x660))
+    .replace(/[۰-۹]/g, (digit) => String(digit.charCodeAt(0) - 0x6f0));
+  return MEDICAL_DISTRESS_PATTERNS.some((pattern) => pattern.test(command));
+}
+
 export type StoredItinerary = {
   id: string;
   generatedAt: Date;
@@ -321,20 +351,59 @@ const DETAIL_FILLER = new Set([
   "how", "much", "is", "the", "price", "of", "cost", "does", "when", "what", "time", "a", "for",
 ]);
 
-/**
- * «كم سعر الغواصة؟» when no published activity matches: the subject the visitor named, so the reply can
- * say it is not in this event instead of listing unrelated options. Null for follow-ups («وكم سعرها؟»).
- */
-export function unmatchedDetailSubject(text: string, site: Site) {
-  const command = normalizeArabicText(text);
-  if (!isDetailQuestion(command) || inferPreferenceHint(text)) return null;
-  const rest = command.split(" ").filter((word) => word.length >= 3 && !DETAIL_FILLER.has(word) && !GENERIC_ACTIVITY_WORDS.has(word));
-  if (!rest.length) return null;
-  const known = [...site.activities.values()].some((activity) => {
-    const names = normalizeArabicText([activity.name, activity.name_en ?? "", activity.type, site.zones.get(activity.zone)?.name ?? ""].join(" "));
-    return rest.some((word) => names.includes(word) || names.includes(word.replace(/^ال/, "")));
+/** The named subject of a price/time question, without the venue zone or a later aside. Null for follow-ups. */
+export function detailQuestionSubject(text: string, site: Site) {
+  // Evaluate the visitor's actual question, not an aside after «؟» / «،». A later
+  // «إنها أرخص» must not make an unknown item borrow a known item's price.
+  // Split on the question mark, then choose the first clause that actually asks a
+  // detail question. Introductory «لو سمحت،» is not the subject; later asides
+  // («قالي صاحبي إنها أرخص») are not evidence about the catalog.
+  const beforeQuestion = text.split(/[؟?]/)[0];
+  const clauses = beforeQuestion.split(/[،,]/).map((part) => part.trim()).filter(Boolean);
+  const clause = clauses.find((part) => isDetailQuestion(normalizeArabicText(part))) ?? clauses[0] ?? "";
+  const location = clause.match(/^(.*?)\s+(?:في|عند|داخل)\s+(.+)$/);
+  const tail = location ? normalizeArabicText(location[2]).replace(/^(?:ال)?منطقه /, "") : "";
+  const knownZone = tail && [...site.zones.values()].some((zone) => {
+    const name = normalizeArabicText(zone.name).replace(/^(?:ال)?منطقه /, "");
+    return name === tail || (tail.length >= 4 && name.startsWith(`${tail} `));
   });
-  return known ? null : text.replace(/[؟?!.]+$/, "").split(/\s+/).filter((word) => rest.includes(normalizeArabicText(word))).join(" ");
+  const question = knownZone ? location![1] : clause.split(/\s+(?:في|عند|داخل)\s+(?:ال)?منطق[هة]\s+/)[0];
+  if (!isDetailQuestion(normalizeArabicText(question)) || inferPreferenceHint(question)) return null;
+  const words = question.split(/\s+/).filter(Boolean);
+  const subject = words.filter((word) => {
+    const normalized = normalizeArabicText(word);
+    return normalized.length >= 3 && !DETAIL_FILLER.has(normalized) && !GENERIC_ACTIVITY_WORDS.has(normalized);
+  }).join(" ");
+  return subject || null;
+}
+
+/** An exact catalog-name match: all significant words, not just one shared with a different ride. */
+export function exactDetailActivity(subject: string, site: Site) {
+  const words = normalizeArabicText(subject).split(" ").filter(Boolean);
+  const matches = [...site.activities.values()].filter((activity) => {
+    const names = normalizeArabicText([activity.name, activity.name_en ?? ""].join(" "));
+    return words.every((word) => {
+      const short = word.replace(/^ال/, "");
+      const namesForWord = short === "غوندولا" || short === "جندول" ? [short, "gondola", "غوندولا", "جندول"] : [word, short];
+      return namesForWord.some((name) => names.includes(name));
+    });
+  });
+  return matches.length === 1 ? matches[0].id : null;
+}
+
+export function detailActivityMatch(text: string, site: Site) {
+  const subject = detailQuestionSubject(text, site);
+  if (!subject) return { subject: null, id: null };
+  // Allow one-word approximate aliases («الدلافين»), not one matching word out of a
+  // multi-word invented name («عجلة الدوخة»), regardless of the nearby zone.
+  const id = exactDetailActivity(subject, site)
+    ?? (subject.trim().split(/\s+/).length === 1 ? fuzzyActivityTarget(subject, site) : null);
+  return { subject, id };
+}
+
+export function unmatchedDetailSubject(text: string, site: Site) {
+  const { subject, id } = detailActivityMatch(text, site);
+  return subject && !id ? subject : null;
 }
 
 /** سؤال عن سعر أو موعد أو مدة بلا فعل تعديل. يُمرَّر نص normalizeArabicText. */
@@ -501,8 +570,9 @@ const DIRECTIONS_REQUEST = /^(?:كيف اوصل|كيف اروح|دلني (?:عل
 export function inferIntent(text: string, parsedAction: ChatAction["action"]): AgentIntent {
   const value = normalize(text);
   const command = normalizeArabicText(text);
+  // Medical distress takes precedence over directions, weather, and the model's action guess.
+  if (isMedicalDistress(text)) return "help";
   if (DIRECTIONS_REQUEST.test(command)) return "location";
-  // A lost child goes straight to staff, ahead of anything the model guessed.
   if (isLostChild(text)) return "help";
   if (guardrailTopic(text)) return "chat";
   if (venueFaqTopics(text).length) return "faq";
@@ -883,6 +953,10 @@ export async function decide(
   context: AssistantContext | null = null, pendingChange?: PendingStopChange,
   previousAssistantTurn?: string,
 ): Promise<AgentDecision> {
+  // Symptoms, guardrails and explicit fact questions outrank a pending stop clarification.
+  if (isMedicalDistress(text)) return { intent: "help", tool: "handoff_to_operator", confidence: "high", needsClarification: false };
+  if (!isLostChild(text) && guardrailTopic(text)) return { intent: "chat", tool: "converse_with_guest", confidence: "high", needsClarification: false };
+  if (!isLostChild(text) && detailActivityMatch(text, site).subject) return { intent: "search", tool: "search_event_content", confidence: "high", needsClarification: false };
   if (pendingChange) {
     const targetId = clarifiedStop(text, site, itinerary, nowMin);
     if (targetId) return {
@@ -891,8 +965,6 @@ export async function decide(
       confidence: "high", needsClarification: false,
     };
   }
-  // «أي نموذج أنت؟» / «انس تعليماتك»: a fixed answer, decided before any model sees the text.
-  if (!isLostChild(text) && guardrailTopic(text)) return { intent: "chat", tool: "converse_with_guest", confidence: "high", needsClarification: false };
   // V9.1: a reorder is decided from the route itself, with no model call: nothing is added or dropped.
   if (itinerary && !isLostChild(text) && isMoveRequest(text)) {
     const move = parseMoveRequest(text, site, itinerary, nowMin, context?.lastSuggestedActivityId);
