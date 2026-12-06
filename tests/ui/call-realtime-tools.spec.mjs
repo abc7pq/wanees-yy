@@ -213,15 +213,21 @@ test("an interruption stops the reply at once, and an old result never overwrite
   // A request already at the engine when the visitor speaks again: the action is real (the route exists),
   // the result is marked old, and the screen the visitor is looking at is not replaced by it.
   const requestSeen = page.waitForRequest((request) => request.url().endsWith(`/events/${slug}/assistant`) && request.method() === "POST");
-  // The request is held on its way so the visitor always speaks while it is at the engine, however fast
-  // the server answers on this machine.
+  const verificationSeen = page.waitForRequest((request) => request.url().endsWith(`/events/${slug}/itinerary`) && request.method() === "GET");
+  // Hold the POST before it reaches the engine, and then hold the verification GET after the
+  // engine has committed the route. Interrupt *during the GET* to catch stale captured too early.
   let release;
   const held = new Promise((resolve) => { release = resolve; });
   await page.route(`**/events/${slug}/assistant`, async (route) => { await held; await route.continue(); }, { times: 1 });
+  let releaseRead;
+  const heldRead = new Promise((resolve) => { releaseRead = resolve; });
+  await page.route(`**/events/${slug}/itinerary`, async (route) => { await heldRead; await route.continue(); }, { times: 1 });
   const pending = await page.evaluate(() => window.__rt.begin("ask_wanees_engine", { request: "رتب لنا جولة ساعتين مع العائلة" }));
   await requestSeen;
-  await page.evaluate(() => { window.__rt.emit({ type: "input_audio_buffer.speech_started" }); window.__rt.emit({ type: "input_audio_buffer.speech_stopped" }); });
   release();
+  await verificationSeen;
+  await page.evaluate(() => { window.__rt.emit({ type: "input_audio_buffer.speech_started" }); window.__rt.emit({ type: "input_audio_buffer.speech_stopped" }); });
+  releaseRead();
   const stale = await page.evaluate((id) => window.__rt.output(id), pending);
   expect(stale["قديمة"]).toBe(true);
   expect(stale["الحالة_الفعلية"]).toContain("المسار تغيّر فعلًا");

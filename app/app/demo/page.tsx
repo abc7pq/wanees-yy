@@ -1792,8 +1792,9 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
       const receivedAt = performance.now();
       const stale = callRequestSeqRef.current !== seq || Boolean(info?.isStale());
       const cancelledFlag = data.plan?.status === "none" && data.plan?.changedBy === "visitor_command";
-      // Verify plan mutations here; plan-bound directions are checked below.
-      // Independent plan-less answers remain available.
+      // The engine really ran: its plan may still be the server's active route even though this
+      // reply is old. Verified against GET; the screen is never replaced by an old reply.
+      let serverConfirmed = false;
       if (data.itinerary || cancelledFlag) {
         const reconciled = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, requestEpoch, () => stale || callRequestSeqRef.current !== seq || Boolean(info?.isStale()), durableRequest, eventSlug, data);
         if (reconciled.kind === "superseded") {
@@ -1801,11 +1802,22 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
           return { cancelled: true, note: "الزائر طلب شيئًا أحدث قبل تنفيذ هذا الطلب، فلم يُنفَّذ.", الشاشة: screenNow() };
         }
         if (reconciled.kind === "server") {
-          syncServerPlan(reconciled.plan);
-          await afterRender(false);
-          return { cancelled: true, note: "الرد القديم ألغي، وحالة المسار على الشاشة من الخادم.", الشاشة: screenNow() };
+          if (data.itinerary && data.itineraryId && reconciled.plan.itineraryId === data.itineraryId) {
+            // This exact plan is still the server's active route: keep the baseline stale contract —
+            // the plan is adopted, the call screen is untouched, and the result says what really ran.
+            serverConfirmed = true;
+          } else {
+            syncServerPlan(reconciled.plan);
+            await afterRender(false);
+            return {
+              cancelled: true,
+              الحالة_الفعلية: `${reconciled.plan.itinerary ? "المسار تغيّر فعلًا بهذا الطلب. " : ""}الشاشة تعرض حالة الخادم الحالية، لا نتيجة هذا الرد.`,
+              note: "الرد القديم ألغي، وحالة المسار على الشاشة من الخادم.",
+              الشاشة: screenNow(),
+            };
+          }
         }
-        if (reconciled.kind === "unavailable") {
+        if (!serverConfirmed && reconciled.kind === "unavailable") {
           const safe = planReplyAfterFailedVerification(data);
           if (safe.clearConfirmedCancel && itineraryIdRef.current === requestPlanId) adoptPlanFromReply(data);
           await afterRender(false);
@@ -1813,11 +1825,12 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
           return { draft: safe.text, intent: data.intent, handoff: Boolean(data.handoff), الشاشة: screenNow() };
         }
       }
+      const isStaleNow = () => stale || callRequestSeqRef.current !== seq || Boolean(info?.isStale());
       if (data.directions?.targetId && !(await mayDisplayPlanBoundDirections(planResponseEpochRef, requestEpoch, data.directions?.targetId, requestStopIds, durableRequest, eventSlug, requestPlanId))) {
         await afterRender(false);
         return { cancelled: true, note: "تغيّر المسار؛ اطلب الاتجاهات من جديد.", الشاشة: screenNow() };
       }
-      if (!mayDisplayCallReply(stale || callRequestSeqRef.current !== seq || Boolean(info?.isStale()))) {
+      if (!serverConfirmed && !mayDisplayCallReply(isStaleNow())) {
         // A plan-less old answer can contain directions. It is not allowed to reopen navigation.
         await afterRender(false);
         return { cancelled: true, note: "الزائر طلب شيئًا أحدث؛ تجاهل الرد القديم.", الشاشة: screenNow() };
@@ -1825,7 +1838,11 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
       // A confirmed cancellation also retires queued tools; don't let its turn redraw the route.
       const cancelled = cancelledFlag;
       adoptPlanFromReply(data);
-      if (!cancelled) {
+      if (serverConfirmed && data.itinerary && data.plan?.changedBy !== "visitor_command") {
+        // A newer request is on its way; the plan changed all the same, so its approval state is kept.
+        planAwaitingRef.current = true;
+      }
+      if (!cancelled && !serverConfirmed) {
         noteCallReply(data);
         if (data.proposal?.id && data.proposal?.candidate) {
           setReplanFeedback("");
@@ -1840,12 +1857,13 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
             ? data.sources.filter((source: AssistantSource) => source?.id && source?.name).slice(0, 5)
             : undefined;
       }
-      await afterRender(!stale);
+      await afterRender(!isStaleNow());
       realtimeCallRef.current?.markUi(performance.now() - receivedAt);
+      const staleAtReturn = isStaleNow();
       const planState = !itineraryRef.current?.stops.length ? "لا يوجد مسار" : planAwaitingRef.current ? "معروض ومحفوظ، بانتظار اعتماد الزائر" : "معتمد ومحفوظ";
       // V9.4: the suggestion that came with a fresh draft gets its own scene a moment later; this result
       // is about the draft only, so the voice says one short line and does not read the plan out.
-      const offerLater = !stale && Boolean(data.itinerary && data.opportunity?.id);
+      const offerLater = !staleAtReturn && Boolean(data.itinerary && data.opportunity?.id);
       return {
         draft: typeof data.say === "string" && data.say ? data.say : data.message,
         intent: data.intent,
@@ -1853,10 +1871,10 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
         // voice has nothing to announce or to say twice.
         facts: offerLater && data.facts ? Object.fromEntries(Object.entries(data.facts as Record<string, unknown>).filter(([key]) => key !== "فرصة_مقترحة_تحتاج_موافقة_الزائر")) : data.facts ?? null,
         حالة_الجدول: data.proposal ? "اقتراح مفتوح ينتظر قرار الزائر؛ المسار الحالي لم يتغيّر" : data.itinerary ? `${data.plan?.changedBy === "visitor_command" ? "عُدّل بأمر الزائر؛ " : "بُني وعُرض؛ "}${planState}` : planState,
-        proposal: data.proposal ? { pending: true, id: data.proposal.id, note: stale ? "اقتراح محفوظ لكنه غير معروض لأن الزائر طلب شيئًا أحدث" : "الاقتراح ظاهر للزائر وينتظر موافقته الصريحة" } : null,
+        proposal: data.proposal ? { pending: true, id: data.proposal.id, note: staleAtReturn ? "اقتراح محفوظ لكنه غير معروض لأن الزائر طلب شيئًا أحدث" : "الاقتراح ظاهر للزائر وينتظر موافقته الصريحة" } : null,
         handoff: Boolean(data.handoff),
-        ...(stale
-          ? { الحالة_الفعلية: `${data.itinerary ? "المسار تغيّر فعلًا بهذا الطلب. " : ""}${planState}. الشاشة لم تتغيّر بهذه النتيجة.` }
+        ...(staleAtReturn
+          ? { الحالة_الفعلية: `${data.itinerary ? "المسار تغيّر فعلًا بهذا الطلب. " : ""}${planState}. الشاشة الحالية: ${screenNow()}.` }
           : {}),
         الشاشة: screenNow(),
       };
