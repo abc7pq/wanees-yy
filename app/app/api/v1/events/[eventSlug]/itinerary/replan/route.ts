@@ -292,16 +292,16 @@ export async function POST(request: Request, context: Context) {
       const stale = new Error("proposal became stale during dismissal");
       try {
         await prisma.$transaction(async (tx) => {
-          if (!await claimPlanEpoch(tx, session.id, session.planGeneration)) throw new PlanChangedError();
+          // Lock order only: keep/dismiss is a decision over an existing proposal; its status
+          // guard below (dismissed count) fails closed against a concurrent winner or cancel.
+          await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
           const dismissed = await tx.itinerary.updateMany({
             where: { id: proposal.id, ...baseWhere, status: "proposed" },
             data: { status: "dismissed", decisionAt: new Date() },
           });
           if (!dismissed.count) throw stale;
-          await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
         });
       } catch (error) {
-        if (error instanceof PlanChangedError) return fail("PLAN_CHANGED", "تغيّر جدولك أثناء رفض الاقتراح. حدّث المسار وحاول ثانية.", 409);
         if (error === stale) return fail("PROPOSAL_STALE", "هذا الاقتراح لم يعد متاحًا.", 409);
         throw error;
       }
@@ -311,9 +311,10 @@ export async function POST(request: Request, context: Context) {
     const stale = new Error("proposal became stale during acceptance");
     try {
       await prisma.$transaction(async (tx) => {
-        // Claim the session before touching proposal/base rows so cancel and accept have the
-        // same lock order; an accepted proposal cannot re-activate a plan after cancellation.
-        if (!await claimPlanEpoch(tx, session.id, session.planGeneration)) throw new PlanChangedError();
+        // Lock the session row first (the same lock order as creates and cancel) without claiming
+        // the plan epoch: accepting/keeping is a decision over an existing proposal, and its own
+        // status guards below fail closed against a concurrent cancel or a concurrent winner.
+        await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
         const base = await tx.itinerary.updateMany({
           where: { ...baseWhere, id: latest.id, status: "active" },
           data: { status: "superseded" },
@@ -330,7 +331,6 @@ export async function POST(request: Request, context: Context) {
         await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: decidedAt } });
       });
     } catch (error) {
-      if (error instanceof PlanChangedError) return fail("PLAN_CHANGED", "تغيّر جدولك أثناء قبول الاقتراح. حدّث المسار وحاول ثانية.", 409);
       if (error !== stale) throw error;
       return fail("PROPOSAL_STALE", "تغير المسار أو حالة الموقع أثناء قبول الاقتراح. اطلب اقتراحًا جديدًا.", 409);
     }
