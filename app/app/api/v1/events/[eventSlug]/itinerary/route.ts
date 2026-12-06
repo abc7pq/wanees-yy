@@ -12,7 +12,8 @@ import { getEventClock } from "@/lib/event-clock";
 import { toEngineItinerary, type StoredItinerary } from "@/lib/assistant";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { jsonData, jsonError as contractError } from "@/lib/api-response";
-import { beginIdempotency, completeIdempotency, idempotencyErrorResponse, replayIdempotentResponse } from "@/lib/idempotency";
+import { beginIdempotency, completeIdempotency, abandonIdempotency, idempotencyErrorResponse, replayIdempotentResponse } from "@/lib/idempotency";
+import { claimPlanEpoch, PlanChangedError } from "@/lib/plan-epoch";
 
 export const dynamic = "force-dynamic";
 
@@ -83,14 +84,31 @@ export async function POST(request: Request, context: Context) {
     scope: "itinerary.create",
     payload: parsed.data,
   });
-  if (idempotency.kind === "replay") return replayIdempotentResponse(request, idempotency.body, idempotency.statusCode);
+  if (idempotency.kind === "replay") {
+    // A replayed 201 is a transport retry, not permission to resurrect an itinerary that
+    // was cancelled or replaced after the original request completed.
+    const replayId = (idempotency.body.data as { itineraryId?: unknown } | null)?.itineraryId;
+    const active = typeof replayId === "string" && await prisma.itinerary.findFirst({
+      where: { id: replayId, sessionId: session.id, eventId: session.eventId, status: "active" },
+      select: { id: true },
+    });
+    if (!active) return contractError(request, "PLAN_CHANGED", "تغيّر جدولك منذ الطلب السابق؛ اطلب جدولك من جديد.", 409);
+    return replayIdempotentResponse(request, idempotency.body, idempotency.statusCode);
+  }
   const idempotencyFailure = idempotencyErrorResponse(request, idempotency);
   if (idempotencyFailure) return idempotencyFailure;
   const idempotencyRecordId = idempotency.kind === "proceed" ? idempotency.recordId : null;
 
   const base = new Date();
-  const stored = await prisma.$transaction(async (tx) => {
-    await tx.visitorPreference.upsert({
+  let stored;
+  try {
+    stored = await prisma.$transaction(async (tx) => {
+      // V9.5: the starter plan is created only against the plan epoch observed when the request
+      // started, so a cancellation that commits while the engine is building aborts here (409)
+      // instead of reviving a visit the visitor already cancelled.
+      const claimed = await claimPlanEpoch(tx, session.id, session.planGeneration);
+      if (!claimed) throw new PlanChangedError();
+      await tx.visitorPreference.upsert({
       where: { sessionId: session.id },
       update: {
         companions: preferenceInput?.companions ?? undefined,
@@ -153,7 +171,15 @@ export async function POST(request: Request, context: Context) {
       data: { status: "superseded" },
     });
     return itinerary;
-  });
+    });
+  } catch (error) {
+    // V9.5: the visitor cancelled while this plan was being built — nothing is persisted.
+    if (error instanceof PlanChangedError) {
+      if (idempotencyRecordId) await abandonIdempotency(idempotencyRecordId);
+      return contractError(request, "PLAN_CHANGED", "تغيّرت حالة خطتك أثناء بناء المسار؛ ما حفظت شيئًا. اطلب جدولك من جديد.", 409);
+    }
+    throw error;
+  }
 
   await prisma.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
   // سجل ما زاره الضيف في ملفه (اختياري — فشله لا يؤثر على المسار)

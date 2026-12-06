@@ -32,6 +32,8 @@ export type AssistantContext = {
   lastOpportunityId?: string;
   /** The two things compared last, in the order shown, so «الأولى» or «خلنا على X» is understood as a pick. */
   lastCompareIds?: string[];
+  /** V9.5: the cancel-all confirmation we just asked, bound to the plan it offered to cancel. */
+  pendingCancelChange?: { itineraryId: string; surfaceId: string; askedAt: string };
   updatedAt: string;
 };
 
@@ -72,6 +74,15 @@ function stringArray(value: unknown, max = 8) {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === "string" && item.length <= 120).slice(-max) : [];
 }
 
+function readPendingCancelChange(value: unknown): AssistantContext["pendingCancelChange"] {
+  if (!value || typeof value !== "object") return;
+  const { itineraryId, surfaceId, askedAt } = value as Record<string, unknown>;
+  return typeof itineraryId === "string" && itineraryId.length <= 60
+    && typeof surfaceId === "string" && /^[A-Za-z_][A-Za-z0-9_-]{0,119}$/.test(surfaceId)
+    && typeof askedAt === "string" && Number.isFinite(Date.parse(askedAt))
+    ? { itineraryId, surfaceId, askedAt } : undefined;
+}
+
 export function readAssistantContext(value: unknown, expiresAt: Date | null | undefined, now = new Date()): AssistantContext | null {
   if (!expiresAt || expiresAt.getTime() <= now.getTime() || !value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
@@ -88,6 +99,7 @@ export function readAssistantContext(value: unknown, expiresAt: Date | null | un
     offeredOpportunityIds: stringArray(raw.offeredOpportunityIds, MAX_OPPORTUNITY_IDS),
     lastOpportunityId: typeof raw.lastOpportunityId === "string" && raw.lastOpportunityId.length <= 120 ? raw.lastOpportunityId : undefined,
     lastCompareIds: stringArray(raw.lastCompareIds).slice(0, 2),
+    pendingCancelChange: readPendingCancelChange(raw.pendingCancelChange),
     updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : expiresAt.toISOString(),
   };
 }
@@ -95,7 +107,7 @@ export function readAssistantContext(value: unknown, expiresAt: Date | null | un
 export function mergeAssistantContext(
   current: AssistantContext | null,
   patch: Partial<Pick<AssistantContext, "lastSearchIds" | "lastLocationIds" | "lastSuggestedActivityId" | "stopFeedback" | "callCount" | "declinedOpportunityIds" | "offeredOpportunityIds" | "lastCompareIds">>
-    & { pendingStopChange?: PendingStopChange | null; spokenPosition?: AssistantContext["spokenPosition"] | null; lastOpportunityId?: string | null },
+    & { pendingStopChange?: PendingStopChange | null; spokenPosition?: AssistantContext["spokenPosition"] | null; lastOpportunityId?: string | null; pendingCancelChange?: AssistantContext["pendingCancelChange"] | null },
   now = new Date(),
 ) {
   const next: AssistantContext = {
@@ -111,6 +123,7 @@ export function mergeAssistantContext(
     offeredOpportunityIds: patch.offeredOpportunityIds ? [...new Set(patch.offeredOpportunityIds)].slice(-MAX_OPPORTUNITY_IDS) : current?.offeredOpportunityIds ?? [],
     lastOpportunityId: patch.lastOpportunityId === undefined ? current?.lastOpportunityId : patch.lastOpportunityId ?? undefined,
     lastCompareIds: patch.lastCompareIds ? patch.lastCompareIds.slice(0, 2) : current?.lastCompareIds,
+    pendingCancelChange: patch.pendingCancelChange === undefined ? current?.pendingCancelChange : patch.pendingCancelChange ?? undefined,
     updatedAt: now.toISOString(),
   };
   return next;
@@ -118,6 +131,28 @@ export function mergeAssistantContext(
 
 export function contextExpiresAt(now = new Date()) {
   return new Date(now.getTime() + ASSISTANT_CONTEXT_TTL_MS);
+}
+
+/**
+ * A slow assistant turn computes context from its request-time snapshot. At commit time, preserve
+ * a newer cancel card that appeared while it was composing, and never resurrect one another turn
+ * already consumed. A turn that actually observed that card can still consume it as intended.
+ * Call this under the session-row lock, not before entering the transaction.
+ */
+export function reconcileConcurrentPendingCancel(
+  proposed: AssistantContext | null,
+  observed: AssistantContext | null,
+  committed: AssistantContext | null,
+): AssistantContext | null {
+  const observedCard = observed?.pendingCancelChange;
+  const committedCard = committed?.pendingCancelChange;
+  if (committedCard && committedCard.surfaceId !== observedCard?.surfaceId) {
+    return mergeAssistantContext(proposed, { pendingCancelChange: committedCard });
+  }
+  if (!committedCard && observedCard && proposed?.pendingCancelChange?.surfaceId === observedCard.surfaceId) {
+    return mergeAssistantContext(proposed, { pendingCancelChange: null });
+  }
+  return proposed;
 }
 
 export function contextActivityCandidates(context: AssistantContext | null, availableIds: Set<string>) {

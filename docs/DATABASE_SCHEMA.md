@@ -399,6 +399,7 @@ Fields:
 - consent_state
 - assistant_context (structured IDs only)
 - assistant_context_expires_at
+- plan_generation (V9.5 plan epoch, INT NOT NULL DEFAULT 0)
 - started_at
 - last_seen_at
 - expires_at
@@ -414,6 +415,12 @@ Rules:
 - `previously_visited`: stable activity keys from earlier visits of a remembered guest or a registered visitor,
   copied when the visit starts (at most 200). The planner leaves them out of a new plan unless the visitor asked
   for one by name, or nothing else fits; the agent brief lists them as «جرّب من قبل».
+- `plan_generation`: the V9.5 plan epoch. Every plan transition (create, accept, keep, confirmed cancel)
+  bumps it inside its own transaction, and a create claims the epoch it observed at request start, so a plan
+  built while the visitor cancels is refused with `409 PLAN_CHANGED` instead of reviving the cancelled visit.
+  Cancel is two-phase: free text only asks for confirmation (an A2UI `confirm_cancel_plan` card, remembered in
+  `assistant_context.pendingCancelChange` with a 90-second window); the archive itself commits only from that
+  card's button, or an exact short «نعم» answering it.
 
 ### guest_profiles (opt-in «تذكّرني»)
 

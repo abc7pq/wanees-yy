@@ -33,8 +33,8 @@ export type A2uiMessage =
   | { version: "1.0"; updateDataModel: { surfaceId: string; path?: string; value: unknown } }
   | { version: "1.0"; deleteSurface: { surfaceId: string } };
 
-/** أحداث الأزرار التي يفهمها ونيس. add_to_plan وchoose تمر بالخادم؛ الباقي محلي في التطبيق. */
-export const A2UI_ACTIONS = ["add_to_plan", "choose", "swap_with", "shorten_plan", "get_directions", "show_on_map", "respond_to_proposal"] as const;
+/** أحداث الأزرار التي يفهمها ونيس. add_to_plan وchoose وshorten_plan وconfirm_cancel_plan وkeep_plan تمر بالخادم؛ الباقي محلي في التطبيق. */
+export const A2UI_ACTIONS = ["add_to_plan", "choose", "swap_with", "shorten_plan", "get_directions", "show_on_map", "respond_to_proposal", "confirm_cancel_plan", "keep_plan"] as const;
 export type A2uiActionName = (typeof A2UI_ACTIONS)[number];
 
 const id = z.string().regex(/^[A-Za-z_][A-Za-z0-9_-]{0,119}$/);
@@ -66,6 +66,8 @@ export type SurfaceInput = {
   clarifyOptions?: Array<{ id: string; name: string }>;
   /** نية السؤال التوضيحي: «أضف» تختلف عن «بدّل/شيل». */
   clarifyIntent?: string;
+  /** V9.5: بطاقة تأكيد إلغاء الجدول كاملًا — الإلغاء لا يحدث إلا من زرها أو من «نعم» بعدها. */
+  cancelConfirm?: boolean;
   handoff?: boolean;
   simulatedCrowd?: boolean;
 };
@@ -159,6 +161,16 @@ export function buildAssistantSurface(input: SurfaceInput): A2uiMessage[] | null
     rootChildren.push(b.add({ id: "choices", component: "Row", children: choices }));
   }
 
+  if (input.cancelConfirm) {
+    // V9.5: إلغاء الجدول كاملًا عملية لا رجعة فيها؛ بطاقة التأكيد هي الطريق الوحيد إليها.
+    const lines = [b.text("cancel_q", "ألغي الجدول كاملًا؟ ما أقدر أرجّع ترتيبه بعدها.")];
+    lines.push(b.add({ id: "cancel_actions", component: "Row", children: [
+      b.button("cancel_yes", "نعم، ألغِ الجدول", "primary", { event: { name: "confirm_cancel_plan", userMessage: "ألغِ الجدول كله" } }),
+      b.button("cancel_no", "خلّ جدولي", "default", { event: { name: "keep_plan", userMessage: "لا" } }),
+    ] }));
+    rootChildren.push(b.add({ id: "cancel_confirm", component: "Card", child: b.add({ id: "cancel_col", component: "Column", children: lines }) }));
+  }
+
   if (input.handoff) {
     b.text("handoff_title", "وصل بلاغك لفريق العمليات");
     b.text("handoff_note", "ابقَ قريبًا من أقرب موظف، وفريقنا يتابع معك.", "caption");
@@ -234,6 +246,10 @@ export function validateA2uiMessages(messages: readonly A2uiMessage[]): A2uiErro
 
 /** يحوّل حدث زر وارد إلى رسالة زائر حتمية للمحرك. الأحداث المحلية (اتجاهات، خريطة، اقتراح) تُرجع null. */
 export function actionToVisitorMessage(action: A2uiActionMessage["action"], activityName: (id: string) => string | undefined) {
+  // V9.5: the cancel-all confirmation is a button on our own card, so its message is
+  // deterministic — free text never reaches the destructive path directly.
+  if (action.name === "confirm_cancel_plan") return "ألغِ الجدول كله";
+  if (action.name === "keep_plan") return "لا";
   if (action.name === "shorten_plan") return "قصّر الجولة";
   const activityId = typeof action.context.activityId === "string" ? action.context.activityId : "";
   const name = activityId ? activityName(activityId) : undefined;

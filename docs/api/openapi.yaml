@@ -762,8 +762,9 @@ paths:
         '409':
           description: |
             Catalog version mismatch or incomplete catalog (`CATALOG_VERSION_UNAVAILABLE`,
-            `CATALOG_INCOMPLETE`), or idempotency conflict (`IDEMPOTENCY_KEY_REUSED`,
-            `IDEMPOTENCY_REQUEST_IN_PROGRESS`).
+            `CATALOG_INCOMPLETE`), idempotency conflict (`IDEMPOTENCY_KEY_REUSED`,
+            `IDEMPOTENCY_REQUEST_IN_PROGRESS`), or a plan change that committed while this plan was
+            being built (`PLAN_CHANGED`, V9.5: the visitor cancelled and nothing was persisted).
           content:
             application/json:
               schema:
@@ -876,8 +877,9 @@ paths:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
           description: |
-            Catalog mismatch, stale proposal (`PROPOSAL_STALE`), incomplete catalog, or idempotency
-            conflict (`IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_REQUEST_IN_PROGRESS`).
+            Catalog mismatch, stale proposal (`PROPOSAL_STALE`), incomplete catalog, idempotency
+            conflict (`IDEMPOTENCY_KEY_REUSED`, `IDEMPOTENCY_REQUEST_IN_PROGRESS`), or a plan
+            change that committed while the proposal was being computed (`PLAN_CHANGED`, V9.5).
           content:
             application/json:
               schema:
@@ -1131,7 +1133,9 @@ paths:
         '404':
           $ref: '#/components/responses/SessionNotFound'
         '409':
-          description: The session's catalog version is unavailable.
+          description: |
+            The session's catalog version is unavailable, or a plan change committed while the
+            assistant was building (`PLAN_CHANGED`, V9.5: the visitor cancelled and nothing was persisted).
         '429':
           description: Too many requests.
 
@@ -1151,6 +1155,11 @@ paths:
         visitor's own decision and is applied at once when the engine's result is exactly what was
         asked (`plan.changedBy = visitor_command`). A change the engine had to choose stays a proposal,
         and so does every change made from the chat.
+        Cancel-all (V9.5) is two-phase on every channel: an affirmative free-text cancel only asks
+        for confirmation (a card with `confirm_cancel_plan`, or a later short yes); the archive
+        itself is committed only from that confirmation, and it also moves the session's plan epoch
+        so any plan still being created for this session aborts with `409 PLAN_CHANGED` instead of
+        reviving the cancelled visit.
         With a plan built or re-built, the reply also carries the time and budget left (`resources`)
         and at most one data-backed suggestion (`opportunity`); a refused suggestion is not offered again.
         Conversation turns are redacted and expire after 24 hours.
@@ -2463,6 +2472,8 @@ components:
         - PROPOSAL_REQUIRED
         - PROPOSAL_NOT_FOUND
         - PROPOSAL_STALE
+        - PLAN_CHANGED
+        - CANCEL_CONFIRMATION_STALE
         - RATE_LIMITED
         - IDEMPOTENCY_KEY_INVALID
         - IDEMPOTENCY_KEY_REUSED
@@ -2987,10 +2998,11 @@ components:
     A2uiActionMessage:
       type: object
       description: |
-        A2UI v1.0 renderer-to-agent action (https://a2ui.org). `add_to_plan`, `choose` and `shorten_plan` are
-        mapped server-side to a deterministic visitor message; `get_directions`, `show_on_map`
-        and `respond_to_proposal` are handled by the client and are rejected here with
-        `A2UI_ACTION_UNSUPPORTED`.
+        A2UI v1.0 renderer-to-agent action (https://a2ui.org). `add_to_plan`, `choose`, `shorten_plan`,
+        `confirm_cancel_plan` and `keep_plan` are mapped server-side to a deterministic visitor
+        message; `get_directions`, `show_on_map` and `respond_to_proposal` are handled by the client
+        and are rejected here with `A2UI_ACTION_UNSUPPORTED`. `confirm_cancel_plan` is the button on
+        the cancel-all confirmation card: it is the only free-text-free path that archives a plan.
       required: [version, action]
       additionalProperties: false
       properties:
@@ -3004,7 +3016,7 @@ components:
           properties:
             name:
               type: string
-              enum: [add_to_plan, choose, shorten_plan, get_directions, show_on_map, respond_to_proposal]
+              enum: [add_to_plan, choose, shorten_plan, get_directions, show_on_map, respond_to_proposal, confirm_cancel_plan, keep_plan]
             surfaceId:
               type: string
             sourceComponentId:

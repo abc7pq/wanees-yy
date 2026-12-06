@@ -71,6 +71,23 @@ assert.equal(detectReplyLanguage("تمام", "en"), "ar");
 assert.equal(detectReplyLanguage("Où sont les toilettes s'il vous plaît"), "fr");
 assert.equal(detectReplyLanguage("مجھے کھانا چاہیے کہاں ہے"), "ur");
 
+// A request shorter than one viable activity must not silently reuse the old 150-minute profile.
+{
+  const { tooShortPlanMinutes } = await import("./visitor-understanding.ts");
+  assert.equal(tooShortPlanMinutes?.("سوّ لي جدول لمدة 5 دقايق بس"), 5);
+  assert.equal(tooShortPlanMinutes?.("Build me a 10 minute plan"), 10);
+  assert.equal(tooShortPlanMinutes?.("سوّ لي جدول ساعتين"), null);
+  assert.equal(tooShortPlanMinutes?.("ولدي عمره 5 دقايق"), null);
+  assert.equal(tooShortPlanMinutes?.("سو لي جدول خمس دقايق"), 5, "worded Arabic minutes must be explicit");
+  assert.equal(tooShortPlanMinutes?.("Build me a 5-minute plan"), 5, "hyphenated English minutes must be explicit");
+  assert.equal(tooShortPlanMinutes?.("سو لي جدول دقيقتين بس"), 2, "the dual worded minutes form must be explicit");
+  // Compound durations and start delays are not too-short requests.
+  assert.equal(tooShortPlanMinutes?.("سو لي جدول ساعة و 10 دقايق"), null, "an hour plus minutes is a 70-minute request");
+  assert.equal(tooShortPlanMinutes?.("Build me a plan for an hour and 5 minutes"), null, "an English compound duration is feasible");
+  assert.equal(tooShortPlanMinutes?.("سو لي جدول بعد 10 دقايق"), null, "a start delay is not a duration");
+  assert.equal(tooShortPlanMinutes?.("Build me a plan starting in 10 minutes"), null, "an English start delay is not a duration");
+}
+
 // The model may add only what the visitor's words support.
 const base = understandMessage("ولدي يموت على الطيارات");
 const merged = mergeModelUnderstanding("ولدي يموت على الطيارات", { ...base, likes: [] }, {

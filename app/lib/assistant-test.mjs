@@ -20,6 +20,7 @@ import {
   isSmallTalk,
   namedDirectionTargets,
   searchActivities,
+  explicitPlanConstraintReply,
 } from "./assistant.ts";
 import { composeReply, parseCommand } from "./llm.ts";
 import { mergeAssistantContext, readAssistantContext } from "./assistant-context.ts";
@@ -108,6 +109,24 @@ assert.equal(clarified.preferenceHint, "quiet");
 assert.equal((await decide("الأولى", site, ordinalPlan, profile, profile.start_min, null, pendingStopChange)).targetId, "roaming");
 assert.equal((await decide("وين دورة المياه؟", site, ordinalPlan, profile, profile.start_min, null, pendingStopChange)).intent, "location");
 assert.equal(mergeAssistantContext(pendingContext, { pendingStopChange: null }).pendingStopChange, undefined);
+
+// A slow context-changing answer that began before the cancel question must not overwrite
+// its newly issued confirmation card when it finally commits. Likewise, an old request must
+// not resurrect a confirmation already consumed by a newer request.
+{
+  const { reconcileConcurrentPendingCancel } = await import("./assistant-context.ts");
+  const old = mergeAssistantContext(null, { lastSearchIds: ["old"] });
+  const issued = { itineraryId: "route-1", surfaceId: "wanees_card_1", askedAt: new Date().toISOString() };
+  const live = mergeAssistantContext(old, { pendingCancelChange: issued });
+  const proposed = mergeAssistantContext(old, { lastSearchIds: ["new"] });
+  assert.deepEqual(reconcileConcurrentPendingCancel?.(proposed, old, live).pendingCancelChange, issued,
+    "an older search cannot consume a newer confirmation card");
+  const consumed = mergeAssistantContext(live, { pendingCancelChange: null });
+  assert.equal(reconcileConcurrentPendingCancel?.(live, live, consumed).pendingCancelChange, undefined,
+    "an older write cannot resurrect an already-consumed confirmation");
+  assert.equal(reconcileConcurrentPendingCancel?.(consumed, live, live).pendingCancelChange, undefined,
+    "an intervening answer that saw the card still consumes that card");
+}
 
 const search = searchActivities("أبي تجربة مغامرة", site, profile, catalogVersionId);
 assert.ok(search.length > 0, "search tool should return grounded catalog results");
@@ -518,6 +537,67 @@ function rankSwapsIds(site, profile, plan, next) {
   assert.equal(emergency.intent, "help", "a pending stop clarification cannot override an emergency");
   assert.equal(emergency.tool, "handoff_to_operator");
   console.log("medical distress routes to staff ✓");
+}
+
+// Canceling an entire itinerary is not an ambiguous single-stop removal.
+{
+  const { isCancelEntirePlanMessage } = await import("./assistant.ts");
+  assert.equal(isCancelEntirePlanMessage?.("خلاص ألغِ الجدول كله، ما أبي أي محطة"), true);
+  assert.equal(isCancelEntirePlanMessage?.("ما أبي أي محطة في مساري"), true);
+  assert.equal(isCancelEntirePlanMessage?.("Cancel the whole plan, I don't want any stops"), true);
+  assert.equal(isCancelEntirePlanMessage?.("Cancel my whole plan"), true);
+  assert.equal(isCancelEntirePlanMessage?.("I don't want any stops"), true);
+  assert.equal(isCancelEntirePlanMessage?.("شيل كل المحطات"), true);
+  assert.equal(isCancelEntirePlanMessage?.("Remove all stops"), true);
+  assert.equal(isCancelEntirePlanMessage?.("شيل آخر محطة"), false);
+  assert.equal(isCancelEntirePlanMessage?.("لا تلغي الجدول، بس بدّل أول محطة"), false);
+  assert.equal(isCancelEntirePlanMessage?.("كيف ألغي الجدول؟"), false);
+  assert.equal(isCancelEntirePlanMessage?.("شيل آخر محطة من الجدول"), false, "a named stop within a plan is not cancel-all");
+  assert.equal(isCancelEntirePlanMessage?.("احذف أول محطة من المسار"), false, "an ordinal stop within a route is not cancel-all");
+  assert.equal(isCancelEntirePlanMessage?.("ما أبي ألغي الجدول، بس بدّل أول محطة"), false, "negated Arabic cancellation is not a command");
+  assert.equal(isCancelEntirePlanMessage?.("Please do not remove the whole plan"), false, "negated English cancellation is not a command");
+  assert.equal(isCancelEntirePlanMessage?.("Please don't remove the whole plan"), false, "contracted negation is not a command");
+  assert.equal(isCancelEntirePlanMessage?.("I don't want to cancel the whole plan"), false, "a negated intent to cancel is not a command");
+  assert.equal(isCancelEntirePlanMessage?.("Why did you cancel the whole plan?"), false, "asking about a cancellation is not a command");
+  // A qualified object is a constrained removal, never the destructive whole-plan archive.
+  for (const message of ["ما أبي أي محطة غالية", "ما أبي أي محطة بعيدة", "ما أبي أي محطة مزدحمة", "ما أبي أي محطة للمراهقين",
+    "شيل كل المحطات المزدحمة", "احذف جميع المحطات البعيدة",
+    "I don't want any stops near the entrance", "I don't want any stops with big crowds", "I don't want any stops that are too scary",
+    "Can you cancel the whole plan if it rains", "Cancel the whole plan if it rains", "ألغِ الجدول إذا مطرت",
+    "Cancel the whole plan, if it rains", "شيل كل المحطات، إلا الأولى",
+    "ألغِ الجدول، لا، خله مثل ما هو",
+    "Cancel the whole plan, but keep the first stop", "شيل كل المحطات، بس خلي الأولى",
+    "Cancel the whole plan, but not now", "Cancel the whole plan, provided that it rains",
+    "Cancel the whole plan. Actually, don't cancel it", "I might cancel the whole plan"]) {
+    assert.equal(isCancelEntirePlanMessage?.(message), false, `a qualified or conditional request must not archive the plan: ${message}`);
+  }
+  // V9.5: an affirmative cancel command routes to a confirmation, never directly to the archive.
+  for (const language of ["ar", "en", "fr", "ur"]) {
+    assert.ok(/تأكيد|أكّد|Confirm|confirm|confirmer|تصدیق|تأکید/.test(explicitPlanConstraintReply?.(language, { cancelConfirm: true, hasActivePlan: true }) ?? "")
+      || /نعم|yes|oui|« ?نعم/.test(explicitPlanConstraintReply?.(language, { cancelConfirm: true, hasActivePlan: true }) ?? ""),
+      `the cancel-confirm reply asks for confirmation in ${language}`);
+    assert.ok(/مثل ما هو|as it is|tel quel|ایسا ہی/.test(explicitPlanConstraintReply?.(language, { cancelKept: true }) ?? ""), `the cancel-kept reply reassures in ${language}`);
+  }
+}
+
+// Even an explicit five-minute plan cannot intercept a lost-child handoff.
+{
+  const { shortPlanClarificationMinutes } = await import("./assistant.ts");
+  assert.equal(shortPlanClarificationMinutes?.("ضاع ولدي، سوّ لي جدول 5 دقايق"), null);
+  assert.equal(shortPlanClarificationMinutes?.("سوّ لي جدول 5 دقايق"), 5);
+  assert.equal(isLostChild("ضاع ولدي، سوّ لي جدول 5 دقايق"), true);
+  const emergency = await decide("ضاع ولدي، سوّ لي جدول 5 دقايق", site, initial, profile, profile.start_min);
+  assert.equal(emergency.intent, "help");
+  assert.equal(emergency.tool, "handoff_to_operator");
+}
+
+// Early deterministic replies must honor a French or Urdu visitor's selected language.
+{
+  const { explicitPlanConstraintReply } = await import("./assistant.ts");
+  assert.match(explicitPlanConstraintReply?.("fr", { minutes: 5 }) ?? "", /5 minutes ne suffisent pas/i);
+  assert.match(explicitPlanConstraintReply?.("ur", { minutes: 5 }) ?? "", /5 منٹ/);
+  assert.match(explicitPlanConstraintReply?.("fr", { cancelAll: true, hasActivePlan: true }) ?? "", /annul[ée]/i);
+  assert.match(explicitPlanConstraintReply?.("ur", { cancelAll: true, hasActivePlan: true }) ?? "", /منسوخ/);
 }
 
 // Model output must respect the session language; chat drafts are already deterministic Arabic.

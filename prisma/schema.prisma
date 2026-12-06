@@ -513,6 +513,9 @@ model VisitorSession {
   /// Activities from earlier visits (guest or registered), copied when the visit starts, so a new plan
   /// does not repeat them. The current visit's own stops are not in it.
   previouslyVisited         String[]                @default([])
+  /// V9.5 plan epoch: every plan transition writes this row; creates are conditional on the epoch
+  /// observed at request start, so a plan built while the visitor cancels can never revive the visit.
+  planGeneration            Int                     @default(0)
   startedAt                 DateTime                @default(now())
   lastSeenAt                DateTime                @default(now())
   expiresAt                 DateTime

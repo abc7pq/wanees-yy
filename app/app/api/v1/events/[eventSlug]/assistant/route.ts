@@ -13,6 +13,9 @@ import {
   findActivityTarget,
   isLostChild,
   isMedicalDistress,
+  isCancelEntirePlanMessage,
+  shortPlanClarificationMinutes,
+  explicitPlanConstraintReply,
   normalizeArabicText,
   isProposalDecisionMessage,
   arabicYears,
@@ -44,9 +47,11 @@ import { guardrailReply, guardrailTopic } from "@/lib/agent-guardrails";
 import { mergeVisitorPreferences, recordSessionPlan, visitorVisitCount } from "@/lib/visitor-store";
 import { buildVisitorBrief, clockText, compactSources, minutesText } from "@/lib/agent-persona";
 import { stationsCount } from "@/lib/ar-count";
-import { actionToVisitorMessage, buildAssistantSurface, validateA2uiMessages } from "@/lib/a2ui";
+import { actionToVisitorMessage, buildAssistantSurface, validateA2uiMessages, type A2uiMessage } from "@/lib/a2ui";
+import { claimPlanEpoch, PlanChangedError } from "@/lib/plan-epoch";
+import { resolveCancelConfirmation } from "@/lib/plan-cancel-confirmation";
 import { getChatHistory, rememberChatTurn } from "@/lib/chat-history";
-import { contextExpiresAt, mergeAssistantContext, readAssistantContext, type AssistantContext } from "@/lib/assistant-context";
+import { contextExpiresAt, mergeAssistantContext, readAssistantContext, reconcileConcurrentPendingCancel, type AssistantContext } from "@/lib/assistant-context";
 import { getEventClock } from "@/lib/event-clock";
 import { getVisitorToken, resolveVisitorSession } from "@/lib/visitor-auth";
 import { resolveVisitWindow, visitNowMinute } from "@/lib/visitor-profile";
@@ -229,12 +234,147 @@ export async function POST(request: Request, context: Context) {
     ? actionToVisitorMessage(parsed.data.action.action, (activityId) => site.activities.get(activityId)?.name)
     : null);
   if (!saidMessage) return jsonError("A2UI_ACTION_UNSUPPORTED", "هذا الإجراء يُنفّذ في التطبيق نفسه أو يشير لنشاط غير موجود.", 400);
+  const medicalDistress = isMedicalDistress(saidMessage);
+  // V9.5: destructive cancel-all is two-phase. The classifier (fail-closed, corpus-tested)
+  // only routes to a confirmation card; the archive itself commits from the card's
+  // deterministic button action or from a short «نعم» answering that card. A misread
+  // free-text message can therefore never destroy the visitor's plan.
+  // A kiosk holding a live link grant is read-only: let the main path refuse the change instead.
+  const cancelAction = parsed.data.action?.action;
+  const pendingCancel = storedContext?.pendingCancelChange;
+  const preCancelGuards = !medicalDistress && !isLostChild(saidMessage) && !guardrailTopic(saidMessage) && parsed.data.linkGrantId == null;
+  const cancelDecision = preCancelGuards ? resolveCancelConfirmation(pendingCancel, latest?.id,
+    cancelAction ?? null, parsed.data.message ?? null) : null;
+  // An unbound or expired button is not a visitor command; never turn it into a fresh ask.
+  if ((cancelAction?.name === "confirm_cancel_plan" || cancelAction?.name === "keep_plan") && !cancelDecision) {
+    return jsonError("CANCEL_CONFIRMATION_STALE", "انتهى تأكيد الإلغاء أو تغيّر الجدول. اطلب الإلغاء من جديد.", 409);
+  }
+  const confirmedCancel = cancelDecision === "confirm";
+  const keptCancel = cancelDecision === "keep";
+  const cancelAsk = !confirmedCancel && !keptCancel && preCancelGuards && isCancelEntirePlanMessage(saidMessage);
+  const tooShort = !confirmedCancel && !keptCancel && !cancelAsk && parsed.data.message ? shortPlanClarificationMinutes(saidMessage) : null;
+  if (confirmedCancel || keptCancel || cancelAsk || tooShort != null) {
+    const storedLanguage = (session.preferences?.replyLanguage ?? null) as ReplyLanguage | null;
+    const language = parsed.data.language ?? understandMessage(saidMessage, storedLanguage).language;
+    let answer = "";
+    const redacted = redactConversationText(saidMessage);
+    const retentionExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
+    // The confirmation card for a cancel routed from free text (V9.5); null when we are not asking.
+    let cancelSurface: A2uiMessage[] | null = null;
+    const cancelSurfaceId = cancelAsk && latest ? `wanees_${crypto.randomUUID().replace(/-/g, "")}` : null;
+    const planStatus = latest ? "unchanged" : "none";
+    const staleConfirmation = new Error("cancel confirmation was consumed before commit");
+    try {
+      await prisma.$transaction(async (tx) => {
+      // Every special reply serializes on the session row before reading/writing the pending
+      // confirmation. A late keep/short reply may not erase a newer question it never saw.
+      if (confirmedCancel) {
+        if (!await claimPlanEpoch(tx, session.id, session.planGeneration)) throw new PlanChangedError();
+      } else {
+        await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
+      }
+      const currentSession = await tx.visitorSession.findUnique({
+        where: { id: session.id },
+        select: { assistantContext: true, assistantContextExpiresAt: true, planGeneration: true },
+      });
+      const liveContext = readAssistantContext(currentSession?.assistantContext, currentSession?.assistantContextExpiresAt);
+      if (cancelAsk && currentSession?.planGeneration !== session.planGeneration) throw new PlanChangedError();
+      if (keptCancel && resolveCancelConfirmation(liveContext?.pendingCancelChange, latest?.id, cancelAction ?? null, parsed.data.message ?? null) !== "keep") {
+        throw staleConfirmation;
+      }
+      // The reply reflects what was actually archived, including a withdrawn proposal.
+      let archived = 0;
+      if (confirmedCancel) {
+        // Re-check the issued card after acquiring the session lock; a concurrent intervening
+        // reply may have consumed it while this request was waiting to commit.
+        if (resolveCancelConfirmation(liveContext?.pendingCancelChange, latest?.id, cancelAction ?? null, parsed.data.message ?? null) !== "confirm") {
+          throw staleConfirmation;
+        }
+        archived = (await tx.itinerary.updateMany({
+          where: { sessionId: session.id, eventId: session.eventId, status: { in: ["active", "proposed"] } },
+          data: { status: "cancelled", decisionAt: new Date() },
+        })).count;
+      }
+      if (confirmedCancel) {
+        answer = explicitPlanConstraintReply(language, { cancelAll: true, hasActivePlan: archived > 0 });
+      } else if (keptCancel) {
+        answer = explicitPlanConstraintReply(language, { cancelKept: true });
+      } else if (cancelAsk) {
+        answer = explicitPlanConstraintReply(language, { cancelConfirm: true, hasActivePlan: Boolean(latest) });
+        if (latest && cancelSurfaceId) cancelSurface = buildAssistantSurface({
+          surfaceId: cancelSurfaceId,
+          intent: "modify", sources: [], cancelConfirm: true,
+        }) ?? null;
+        if (cancelSurface && validateA2uiMessages(cancelSurface).length > 0) cancelSurface = null;
+      } else {
+        answer = explicitPlanConstraintReply(language, { minutes: tooShort! });
+      }
+      await tx.conversationTurn.createMany({ data: [
+        { sessionId: session.id, role: "user", redactedContent: redacted, retentionExpiresAt },
+        { sessionId: session.id, role: "assistant", redactedContent: answer, retentionExpiresAt },
+      ] });
+      await tx.assistantEvent.create({ data: {
+        sessionId: session.id, eventId: session.eventId,
+        intent: confirmedCancel || cancelAsk ? "remove" : "build",
+        toolName: confirmedCancel || cancelAsk ? "modify_itinerary" : null,
+        resultType: confirmedCancel ? "ANSWER" : "CLARIFICATION",
+        sourceCount: 0, latencyMs: Date.now() - startedAt,
+      } });
+      await tx.visitorSession.update({
+        where: { id: session.id },
+        data: {
+          lastSeenAt: new Date(),
+          // A confirmed cancel wipes the assistant context (a fresh start); the confirmation question
+          // itself is remembered so the next short «نعم»/«لا» resolves it, and any other message clears it.
+          ...(confirmedCancel ? { assistantContext: Prisma.JsonNull, assistantContextExpiresAt: null } : {}),
+          ...(cancelAsk || keptCancel ? {
+            assistantContext: mergeAssistantContext(liveContext, { pendingCancelChange: cancelAsk && latest && cancelSurface && cancelSurfaceId
+              ? { itineraryId: latest.id, surfaceId: cancelSurfaceId, askedAt: new Date().toISOString() } : null }),
+            assistantContextExpiresAt: contextExpiresAt(),
+          } : {}),
+          // Even a too-short-plan clarification is an intervening reply: it consumes the
+          // pending cancellation question so a later unrelated «نعم» cannot archive the plan.
+          ...(tooShort != null ? {
+            assistantContext: mergeAssistantContext(liveContext, { pendingCancelChange: null }),
+            assistantContextExpiresAt: contextExpiresAt(),
+          } : {}),
+        },
+      });
+      });
+    } catch (error) {
+      if (error === staleConfirmation) {
+        return jsonError("CANCEL_CONFIRMATION_STALE", "انتهى تأكيد الإلغاء أو تغيّر السؤال. اطلب الإلغاء من جديد.", 409);
+      }
+      if (error instanceof PlanChangedError) {
+        return jsonError("PLAN_CHANGED", "تغيّر جدولك أثناء التأكيد. اطلب إلغاءه من جديد.", 409);
+      }
+      throw error;
+    }
+    rememberChatTurn(session.id, redacted, answer);
+    return jsonData(request, {
+      message: answer, say: answer, offerSay: null, ui: cancelSurface,
+      intent: confirmedCancel || cancelAsk ? "remove" : "build", tool: confirmedCancel || cancelAsk ? "modify_itinerary" : null,
+      confidence: "high", needsClarification: !confirmedCancel,
+      itineraryId: confirmedCancel ? null : latest?.id ?? null,
+      itinerary: null, proposal: null,
+      next: confirmedCancel ? null : describeNextStop(currentPlan, nowMin),
+      sources: [], warnings: [], directions: null, map: null, handoff: null, clock,
+      position: null, understanding: { language, assumptions: [], question: null },
+      plan: { status: confirmedCancel ? "none" : planStatus, changedBy: confirmedCancel ? "visitor_command" : null },
+      resources: null, comparison: null, opportunity: null,
+    }, { persistence: "postgresql", catalogVersionId: session.catalogVersionId, generatedAt: new Date().toISOString(), retention: "conversation_turns_expire_after_24h" });
+  }
   // V9.1 (the meaning before the words): «المطعم غالي» is a request for a cheaper one, «عيالي طفشوا» for
   // something livelier, «بعيد» for something closer. The engine works on the plain request; the visitor's
   // own words are what the conversation log keeps.
+  // The confirmation question is asked once (V9.5): a message that neither answers it nor asks again
+  // closes it, so a later unrelated «نعم» — answering a suggestion, say — can never archive the plan.
+  if (persistedContext?.pendingCancelChange && !confirmedCancel && !keptCancel && !cancelAsk) {
+    contextToPersist = mergeAssistantContext(contextToPersist, { pendingCancelChange: null });
+    contextChanged = true;
+  }
   // Symptoms are classified from the visitor's actual words, before an implied complaint
   // («بعيد» → «أبي شي أقرب») can replace them with a harmless search request.
-  const medicalDistress = isMedicalDistress(saidMessage);
   const implied = parsed.data.message && !medicalDistress ? impliedRequest(saidMessage, site, currentPlan, nowMin, focusActivityId ?? persistedContext?.lastSuggestedActivityId) : null;
   const visitorMessage = implied?.message ?? saidMessage;
   // A suggestion WANEES made is waiting for an answer: a short yes adds it, a short no is remembered.
@@ -448,7 +588,9 @@ export async function POST(request: Request, context: Context) {
   const guestSignal = visitHistory ? { visitedKeys: visitHistory.visitedKeys } : null;
   const guardTopic = decision.intent === "chat" ? guardrailTopic(visitorMessage) : null;
   if (pendingChange) {
-    contextToPersist = mergeAssistantContext(storedContext, { pendingStopChange: null });
+    // Preserve any pending cancellation already cleared by this intervening reply.
+    // Rebuilding from storedContext would resurrect the old card before a later «نعم».
+    contextToPersist = mergeAssistantContext(contextToPersist, { pendingStopChange: null });
     contextChanged = true;
   }
 
@@ -1316,9 +1458,17 @@ export async function POST(request: Request, context: Context) {
   rememberChatTurn(session.id, redactedMessage, answer);
 
   const retentionExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
-  const contextData = contextChanged
-    ? { assistantContext: contextToPersist ?? Prisma.JsonNull, assistantContextExpiresAt: contextToPersist ? contextExpiresAt() : null }
-    : {};
+  // The assistant may have spent seconds composing. Re-read the context under the session-row lock
+  // before persisting a context change: a newer confirmation card must survive an older slow reply.
+  const contextDataFor = async (tx: Prisma.TransactionClient) => {
+    if (!contextChanged) return {};
+    const currentSession = await tx.visitorSession.findUnique({
+      where: { id: session.id }, select: { assistantContext: true, assistantContextExpiresAt: true },
+    });
+    const committed = readAssistantContext(currentSession?.assistantContext, currentSession?.assistantContextExpiresAt);
+    const merged = reconcileConcurrentPendingCancel(contextToPersist, persistedContext, committed);
+    return { assistantContext: merged ?? Prisma.JsonNull, assistantContextExpiresAt: merged ? contextExpiresAt() : null };
+  };
   if (updatedPlan) {
     const stableKeys = updatedPlan.stops.map((stop) => stop.act_id);
     const dbActivities = await prisma.activity.findMany({
@@ -1332,8 +1482,14 @@ export async function POST(request: Request, context: Context) {
     const shouldPropose = Boolean(latest) && !applyDirectly;
     if (shouldPropose) assistantResultType = "TOOL_RESULT";
     const proposalExpiresAt = shouldPropose ? new Date(Date.now() + 15 * 60_000) : null;
-    const stored = await prisma.$transaction(async (tx) => {
-      await tx.itinerary.updateMany({
+    let stored;
+    try {
+      stored = await prisma.$transaction(async (tx) => {
+        // V9.5: this create is conditional on the plan epoch observed when the request started,
+        // so a cancellation that committed meanwhile aborts the build instead of being revived.
+        const claimed = await claimPlanEpoch(tx, session.id, session.planGeneration);
+        if (!claimed) throw new PlanChangedError();
+        await tx.itinerary.updateMany({
         where: { sessionId: session.id, eventId: session.eventId, catalogVersionId: session.catalogVersionId, status: "proposed" },
         data: { status: "dismissed", decisionAt: new Date() },
       });
@@ -1400,9 +1556,16 @@ export async function POST(request: Request, context: Context) {
         });
         handoffId = handoff.id;
       }
-      await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date(), ...contextData } });
+      await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date(), ...(await contextDataFor(tx)) } });
       return nextItinerary;
-    });
+      });
+    } catch (error) {
+      // V9.5: the plan epoch moved (the visitor cancelled) while this build was computing.
+      if (error instanceof PlanChangedError) {
+        return contractError(request, "PLAN_CHANGED", "تغيّرت حالة خطتك أثناء الطلب؛ ما حفظت شيئًا. اطلبها من جديد بعد قليل.", 409);
+      }
+      throw error;
+    }
     // A plan the assistant built directly is active now; a proposal is recorded when the visitor accepts it.
     if (!shouldPropose) await recordSessionPlan(session, stableKeys);
     if (shouldPropose && latest) {
@@ -1420,6 +1583,9 @@ export async function POST(request: Request, context: Context) {
     }
   } else {
     await prisma.$transaction(async (tx) => {
+      // A plan-less answer also writes context. Lock the session first so the commit-time
+      // merge below sees any confirmation card issued while this answer was composing.
+      await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
       await tx.conversationTurn.createMany({
         data: [
           { sessionId: session.id, role: "user", redactedContent: redactedMessage, retentionExpiresAt },
@@ -1448,7 +1614,7 @@ export async function POST(request: Request, context: Context) {
         });
         handoffId = handoff.id;
       }
-      await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date(), ...contextData } });
+      await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date(), ...(await contextDataFor(tx)) } });
     });
   }
 

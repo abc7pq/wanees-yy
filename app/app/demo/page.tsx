@@ -34,7 +34,7 @@ import { firstFutureDemoStop } from "@/lib/demo-event-target";
 import type { IncentiveDisplay } from "@/lib/incentives/types";
 import { ItineraryTimeRange } from "@/lib/quiz-progress";
 import { clock12, clockRange12 } from "@/lib/clock-format";
-import { applyReplanOutcome, sendReplanDecision, STALE_PROPOSAL_MESSAGE } from "@/lib/replan-decision";
+import { applyAssistantPlanReply, applyVerifiedServerPlan, invalidateDirectionsRequest, mayDisplayCallReply, mayDisplayPlanBoundDirections, planReplyAfterFailedVerification, reconcilePlanCompletion, resetCallNavigationAfterCancel, stripCancelledPlanCards, sendReplanDecision, STALE_PROPOSAL_MESSAGE, verifiedReplanOutcome } from "@/lib/replan-decision";
 import { preferencesFromSnapshot as savedPreferences } from "@/lib/visitor-preferences";
 import { understandMessage } from "@/lib/visitor-understanding";
 import { describeScreen, resolveScreenItem, screenInTransit, type ScreenDescriptor } from "@/lib/screen-state";
@@ -322,7 +322,11 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
   const chatInFlightRef = useRef(false);
   // Latest itinerary for long-lived effects (the live poll) that must not read a stale closure.
   const itineraryRef = useRef<Itinerary | null>(null);
-  itineraryRef.current = state?.itinerary ?? null;
+  const cancelledPlanRef = useRef(false);
+  // A cancelled visit is never resurrected by the render-time state mirror below.
+  itineraryRef.current = cancelledPlanRef.current ? null : state?.itinerary ?? null;
+  // Each response observes an epoch; cancel (and a later explicit request) retires earlier replies.
+  const planResponseEpochRef = useRef(0);
   const [confirmNewVisit, setConfirmNewVisit] = useState(false);
   const newVisitOpener = useRef<HTMLButtonElement | null>(null);
   // The venue closed after being open (or the clock is past closing): the night is over.
@@ -593,9 +597,10 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     setEventNavigation(null);
     setSelectedStartPoint("");
     setPhase("welcome");
+    cancelledPlanRef.current = false;
     setState(null);
     setMessages([]);
-    directionsRequestRef.current += 1;
+    invalidateDirectionsRequest(directionsRequestRef);
     setDirSheet(false);
     setDirBusy(false);
     setDirGpsFix(null);
@@ -768,6 +773,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
       const current = (await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/session`).catch(() => null))?.data;
       setPartyCount(planPartySize(current?.preferences?.partySize, 1) ?? 1);
       itineraryIdRef.current = itineraryId ?? "";
+      cancelledPlanRef.current = false;
       const minute = nowMinute ?? current?.clock?.nowMinute ?? 1080;
       setState({ sessionId: session.data.sessionId, itineraryId: itineraryId ?? undefined, itinerary, now: minute, nowText: fmt(minute), demoMode: false });
       setAssumptions(Array.isArray(reply.understanding?.assumptions) ? reply.understanding.assumptions : []);
@@ -944,8 +950,9 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
   };
 
   const closeDirections = () => {
-    directionsRequestRef.current += 1;
+    invalidateDirectionsRequest(directionsRequestRef);
     setDirBusy(false);
+    setDirError("");
     setDirGpsFix(null);
     setDirResult(null);
     setDirSheet(false);
@@ -1008,7 +1015,11 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
   const startAirGuide = async (opener?: HTMLButtonElement, targetId?: string) => {
     const target = openDirections(targetId, opener);
     if (!gpsAvailable || !target) return;
-    const outcome = await fetchDirections("", target, true);
+    const epoch = planResponseEpochRef.current;
+    const route = fetchDirections("", target, true);
+    const requestId = directionsRequestRef.current;
+    const outcome = await route;
+    if (directionsRequestRef.current !== requestId || planResponseEpochRef.current !== epoch) return;
     if (outcome?.fix && !outcome.result.demoRoute && outcome.result.pathNodes.length) {
       showDirectionsOnMap(outcome.result, { fix: outcome.fix });
       return;
@@ -1016,7 +1027,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     if (!outcome) {
       // GPS غير متاح أو خارج الموقع: نحسب الطريق من نقطة الانطلاق ونعرض خيار المحاكاة بدل طريق مسدود
       const fallback = await fetchDirections(visitOrigin(), target);
-      if (fallback) setDirError("ما قدرنا نحدد موقعك داخل الفعالية، فحسبنا الطريق من آخر محطة في مسارك أو من نقطة انطلاقك. تقدر تجرّب التوجيه بالمحاكاة.");
+      if (fallback && planResponseEpochRef.current === epoch) setDirError("ما قدرنا نحدد موقعك داخل الفعالية، فحسبنا الطريق من آخر محطة في مسارك أو من نقطة انطلاقك. تقدر تجرّب التوجيه بالمحاكاة.");
     }
   };
 
@@ -1154,9 +1165,11 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
             lastReroute = Date.now();
             offRouteReadings = 0;
             const query = new URLSearchParams({ to: result.target.id, from: current.node.id });
+            const guideEpoch = planResponseEpochRef.current;
             void durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/directions?${query.toString()}`)
               .then((response) => {
-                if (airGuideWatchRef.current !== null) navigator.geolocation.clearWatch(airGuideWatchRef.current);
+                if (planResponseEpochRef.current !== guideEpoch || airGuideWatchRef.current === null) return;
+                navigator.geolocation.clearWatch(airGuideWatchRef.current);
                 airGuideWatchRef.current = null;
                 showDirectionsOnMap(response.data as DirectionsPayload, { fix: current });
               })
@@ -1289,8 +1302,14 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     const run = (async () => {
       if (modeRef.current !== "durable") { planAwaitingRef.current = false; setCallStage({ kind: "saved" }); return { saved: true, note: "الخطة في صفحة مساري" }; }
       setCallConfirmBusy(true);
+      const requestEpoch = planResponseEpochRef.current;
       try {
         const current = (await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/itinerary`)).data;
+        if (planResponseEpochRef.current !== requestEpoch) {
+          const checked = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, requestEpoch, () => true, durableRequest, eventSlug, current);
+          if (checked.kind === "server") syncServerPlan(checked.plan);
+          return { saved: false, reason: "plan_changed", note: "تغيّر المسار أثناء التحقق؛ لا تقل إن شيئًا حُفظ." };
+        }
         if (!current?.itinerary?.stops?.length) throw new Error("PLAN_NOT_SAVED");
         adoptPlanFromReply(current);
         planAwaitingRef.current = false;
@@ -1323,7 +1342,9 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     if (!yes && !no) return null;
     if (callStage.kind === "proposal" && replanProposal) {
       const outcome = await resolveReplanProposal(yes ? "accept" : "keep_current");
-      return { text: outcome === "applied" ? "تم، عدلتها." : outcome === "kept" ? "أبشر، نخليه مثل ما هو." : "ما قدرت أحفظ اختيارك، جرّب من الزر على الشاشة." };
+      return { text: outcome === "applied" ? "تم، عدلتها." : outcome === "kept" ? "أبشر، نخليه مثل ما هو."
+        : outcome === "unknown" ? "ما قدرت أتأكد من نتيجة اختيارك؛ ممكن يكون انحفظ. اطلب آخر تحديث للمسار قبل ما تعيد المحاولة."
+        : outcome === "stale" ? "تغيّر المسار، اطلب اقتراح جديد." : "ما قدرت أحفظ اختيارك، جرّب من الزر على الشاشة." };
     }
     // A suggestion WANEES just made is the question on the table: «إيه» or «لا» answers it (the engine adds
     // it or remembers the refusal). «اعتمد» is about the plan itself.
@@ -1428,9 +1449,51 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     // is looking at in place; the call never falls back to the robot screen after a reply.
   };
 
+  const clearCancelledCallView = () => {
+    const oldStops = itineraryRef.current?.stops.map((stop) => stop.act_id) ?? [];
+    const independentRoute = callStageRef.current.kind === "nav" && !oldStops.includes(callStageRef.current.targetId);
+    planResponseEpochRef.current += 1;
+    callRequestSeqRef.current += 1;
+    cancelledPlanRef.current = true;
+    itineraryRef.current = null;
+    itineraryIdRef.current = undefined;
+    setMessages((messages) => stripCancelledPlanCards(messages, oldStops));
+    closeDirections();
+    stopGuide();
+    callPlanRef.current = null;
+    callUiRef.current = null;
+    callOptionsRef.current = undefined;
+    resetCallNavigationAfterCancel(callStageHistoryRef, callGoingBackRef, callNavRequestRef);
+    setCallNavBusy(false);
+    if (!independentRoute) { setMapPath(null); setCallRoute(null); setCallStage({ kind: "base" }); }
+    else {
+      // Keeping an unrelated nav route: the reset above left `goingBack` true so this render
+      // does not re-push the stage, but the flag must not swallow the next genuine change.
+      callGoingBackRef.current = false;
+    }
+    setReplanProposal(null);
+    setReplanFeedback("");
+    setPlanNotice("");
+    setStopMenuId(null);
+    setCallAddedId(null);
+    setCallOpportunity(null);
+    setCallOfferQueued(null);
+    setCallResources(null);
+    setCallComparison(null);
+    planAwaitingRef.current = false;
+  };
+
+  const syncServerPlan = (plan: { itineraryId: string | null; itinerary: Itinerary | null }) => {
+    if (!plan.itinerary && (itineraryRef.current || itineraryIdRef.current)) clearCancelledCallView();
+    if (plan.itinerary) { cancelledPlanRef.current = false; itineraryIdRef.current = plan.itineraryId ?? undefined; }
+    setState((previous) => previous ? applyVerifiedServerPlan(previous, plan, cancelledPlanRef.current) : previous);
+  };
+
   const sendChat = async (text: string, fromCall = false, a2uiAction?: A2uiActionMessage): Promise<VoiceReply | null> => {
     if (!text.trim() || !state) return null;
     const sessionId = sessionRef.current;
+    const requestPlanId = itineraryIdRef.current;
+    const requestStopIds = itineraryRef.current?.stops.map((stop) => stop.act_id) ?? [];
     if (/ضعت|ضايعت|ضايع|وين أنا/.test(text)) {
       if (isPitch) { if (fromCall) closeVoice(); setShowPlaces(true); }
       else if (fromCall) void startCallNav();
@@ -1457,6 +1520,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     try {
       if (modeRef.current === "durable") {
         trackDurable(eventSlug, "assistant_message");
+        const requestEpoch = ++planResponseEpochRef.current;
         const response = await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/assistant`, {
           method: "POST",
           body: JSON.stringify(a2uiAction
@@ -1465,14 +1529,60 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
         });
         if (sessionRef.current !== sessionId) return null;
         const data = response.data;
+        const cancelled = data.plan?.status === "none" && data.plan?.changedBy === "visitor_command";
+        // Plan mutations and directions to an old plan stop need server verification;
+        // independent plan-less answers (weather, FAQ, facilities) remain visible.
+        if (data.itinerary || cancelled) {
+          const reconciled = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, requestEpoch, () => false, durableRequest, eventSlug, data);
+          if (sessionRef.current !== sessionId) return null;
+          if (reconciled.kind === "superseded") {
+            // A newer request owns the screen; this reply is dropped, but never leave the typing bubble.
+            setMessages((m) => [...m.filter((x) => x.role !== "typing")]);
+            return null;
+          }
+          if (reconciled.kind === "server") {
+            syncServerPlan(reconciled.plan);
+            setMessages((m) => [...m.filter((x) => x.role !== "typing"), { role: "agent", text: "تحققت من المسار الحالي. اطلب مني آخر تحديث إذا حاب." }]);
+            return null;
+          }
+          if (reconciled.kind === "unavailable") {
+            // The cancel POST committed even though verification failed. Do not retain its old
+            // route or repeat the server's unverified completion text/action buttons.
+            const safe = planReplyAfterFailedVerification(data);
+            if (safe.clearConfirmedCancel && itineraryIdRef.current === requestPlanId) {
+              clearCancelledCallView();
+              setState((previous) => previous ? applyAssistantPlanReply(previous, data) : previous);
+            }
+            setMessages((m) => [...m.filter((x) => x.role !== "typing"), { role: "agent", text: safe.text, ui: null, handoff: Boolean(data.handoff) }]);
+            return { text: safe.text };
+          }
+        }
+        if (data.directions?.targetId && !(await mayDisplayPlanBoundDirections(planResponseEpochRef, requestEpoch, data.directions?.targetId, requestStopIds, durableRequest, eventSlug, requestPlanId))) {
+          if (sessionRef.current !== sessionId) return null;
+          const warning = "تغيّر مسارك. اطلب الاتجاهات من جديد.";
+          setMessages((m) => [...m.filter((x) => x.role !== "typing"), { role: "agent", text: warning }]);
+          return { text: warning };
+        }
         if (data.proposal?.id && data.proposal?.candidate) {
           setReplanFeedback("");
           setReplanProposal({ ...data.proposal, kind: "assistant" });
           trackDurable(eventSlug, "replan_proposed");
         }
-        setState((previous) => previous ? {
-          ...previous,
-          ...(data.itinerary ? { itinerary: data.itinerary } : {}),
+        // Only a visitor-command cancel clears the screen. A plain plan-less reply (any "none")
+        // must not reset the call screen or wipe in-progress navigation for plan-less visitors.
+        if (cancelled) {
+          clearCancelledCallView();
+        } else if (data.itinerary) {
+          cancelledPlanRef.current = false;
+          if (data.itineraryId) itineraryIdRef.current = data.itineraryId;
+        }
+        // A clear is always safe to apply — only adoptions need the epoch guard. If a queued
+        // turn bumped the epoch between the reply and this update, dropping a CLEAR would let
+        // the next render re-adopt the cancelled plan from the stale state.
+        const clearsPlan = cancelled || (!data.itinerary && !itineraryRef.current);
+        const appliedEpoch = planResponseEpochRef.current;
+        setState((previous) => previous && (clearsPlan || planResponseEpochRef.current === appliedEpoch) ? {
+          ...applyAssistantPlanReply(previous, data),
           ...(data.clock?.nowMinute != null ? { now: data.clock.nowMinute, nowText: fmt(data.clock.nowMinute) } : {}),
         } : previous);
         // V9.1: a suggestion comes with its own card (the same card component, with «أضف لمساري»).
@@ -1483,7 +1593,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
             : undefined;
         setMessages((m) => [...m.filter((x) => x.role !== "typing"), { role: "agent", text: data.message, options, ui: Array.isArray(data.ui) ? data.ui : null, handoff: Boolean(data.handoff), directions: data.directions ?? null, plan: data.itinerary?.stops?.length ? data.itinerary.stops : null }]);
         if (data.itinerary) trackDurable(eventSlug, "replan_applied");
-        if (fromCall) noteCallReply(data);
+        if (fromCall && !cancelled) noteCallReply(data);
         // In a call the proposal is answered on the call screen or by voice, so the call keeps listening.
         // V9.4: the voice says the short line; the written reply stays in the chat. In the fallback voice
         // (no tools, no app events) the suggestion is said right after the plan line.
@@ -1549,12 +1659,21 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
 
   // A live-call tool turn: the engine decides, the realtime voice only phrases the returned facts.
   // v7: the plan the engine built or replaced during a call or a chat is the one later replans build on.
-  const adoptPlanFromReply = (data: { itinerary?: Itinerary | null; itineraryId?: string | null; clock?: { nowMinute?: number } }) => {
+  const adoptPlanFromReply = (data: { itinerary?: Itinerary | null; itineraryId?: string | null; plan?: { status?: string; changedBy?: string | null }; clock?: { nowMinute?: number } }) => {
     const hadPlan = Boolean(itineraryRef.current);
-    if (data.itinerary && data.itineraryId) itineraryIdRef.current = data.itineraryId;
-    setState((previous) => previous ? {
-      ...previous,
-      ...(data.itinerary ? { itinerary: data.itinerary, ...(data.itineraryId ? { itineraryId: data.itineraryId } : {}) } : {}),
+    const cancelled = data.plan?.status === "none" && data.plan?.changedBy === "visitor_command";
+    if (cancelled) {
+      clearCancelledCallView();
+    } else if (data.itinerary) {
+      cancelledPlanRef.current = false;
+      if (data.itineraryId) itineraryIdRef.current = data.itineraryId;
+    }
+    // Clears are unconditional; only adoptions are epoch-guarded (a dropped clear would
+    // let the render-time ref reassignment resurrect the cancelled plan).
+    const clearsPlan = cancelled || (!data.itinerary && !itineraryRef.current);
+    const epoch = planResponseEpochRef.current;
+    setState((previous) => previous && (clearsPlan || planResponseEpochRef.current === epoch) ? {
+      ...applyAssistantPlanReply(previous, data),
       ...(data.clock?.nowMinute != null ? { now: data.clock.nowMinute, nowText: fmt(data.clock.nowMinute) } : {}),
     } : previous);
     if (data.itinerary && !hadPlan) {
@@ -1565,15 +1684,20 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
 
   // Ending a call that built no plan yet: the safe starter plan, so the screen is never empty.
   const ensureStarterPlan = async () => {
-    if (modeRef.current !== "durable" || !state || state.itinerary || isBuildingPlan) return;
+    if (modeRef.current !== "durable" || !state || state.itinerary || isBuildingPlan || cancelledPlanRef.current) return;
     setIsBuildingPlan(true);
+    const epoch = planResponseEpochRef.current;
     try {
       const plan = (await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/itinerary`, { method: "POST", body: JSON.stringify({ generatedReason: "voice_call" }) })).data;
+      const result = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, epoch, () => false, durableRequest, eventSlug, plan);
+      if (result.kind === "server") { syncServerPlan(result.plan); return; }
+      if (result.kind !== "reply") return;
       adoptPlanFromReply(plan);
       setOpeningReply("");
       setMessages((m) => [...m, { role: "agent", text: "جهزت لك جولة مبدئية بافتراضات آمنة، وكل ما قلت لي أكثر عدّلتها.", plan: plan.itinerary?.stops?.length ? plan.itinerary.stops : null }]);
     } catch {
-      // The visitor can still ask for a plan in the chat.
+      // V9.5: a 409 PLAN_CHANGED here means the visitor cancelled while this was building and the
+      // server kept no plan — the correct outcome. Anything else: the visitor can still ask in chat.
     } finally {
       setIsBuildingPlan(false);
     }
@@ -1651,6 +1775,9 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
       setCallNeeds(needsFromText(request));
       setCallWorking(true);
       let data;
+      const requestPlanId = itineraryIdRef.current;
+      const requestStopIds = itineraryRef.current?.stops.map((stop) => stop.act_id) ?? [];
+      const requestEpoch = ++planResponseEpochRef.current;
       try {
         const response = await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/assistant`, {
           method: "POST",
@@ -1663,10 +1790,42 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
         if (callRequestSeqRef.current === seq) setCallWorking(false);
       }
       const receivedAt = performance.now();
-      // The engine really ran: the route, if it changed, is the visitor's route whatever happens to the reply.
-      adoptPlanFromReply(data);
       const stale = callRequestSeqRef.current !== seq || Boolean(info?.isStale());
-      if (!stale) {
+      const cancelledFlag = data.plan?.status === "none" && data.plan?.changedBy === "visitor_command";
+      // Verify plan mutations here; plan-bound directions are checked below.
+      // Independent plan-less answers remain available.
+      if (data.itinerary || cancelledFlag) {
+        const reconciled = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, requestEpoch, () => stale || callRequestSeqRef.current !== seq || Boolean(info?.isStale()), durableRequest, eventSlug, data);
+        if (reconciled.kind === "superseded") {
+          await afterRender(false);
+          return { cancelled: true, note: "الزائر طلب شيئًا أحدث قبل تنفيذ هذا الطلب، فلم يُنفَّذ.", الشاشة: screenNow() };
+        }
+        if (reconciled.kind === "server") {
+          syncServerPlan(reconciled.plan);
+          await afterRender(false);
+          return { cancelled: true, note: "الرد القديم ألغي، وحالة المسار على الشاشة من الخادم.", الشاشة: screenNow() };
+        }
+        if (reconciled.kind === "unavailable") {
+          const safe = planReplyAfterFailedVerification(data);
+          if (safe.clearConfirmedCancel && itineraryIdRef.current === requestPlanId) adoptPlanFromReply(data);
+          await afterRender(false);
+          realtimeCallRef.current?.markUi(performance.now() - receivedAt);
+          return { draft: safe.text, intent: data.intent, handoff: Boolean(data.handoff), الشاشة: screenNow() };
+        }
+      }
+      if (data.directions?.targetId && !(await mayDisplayPlanBoundDirections(planResponseEpochRef, requestEpoch, data.directions?.targetId, requestStopIds, durableRequest, eventSlug, requestPlanId))) {
+        await afterRender(false);
+        return { cancelled: true, note: "تغيّر المسار؛ اطلب الاتجاهات من جديد.", الشاشة: screenNow() };
+      }
+      if (!mayDisplayCallReply(stale || callRequestSeqRef.current !== seq || Boolean(info?.isStale()))) {
+        // A plan-less old answer can contain directions. It is not allowed to reopen navigation.
+        await afterRender(false);
+        return { cancelled: true, note: "الزائر طلب شيئًا أحدث؛ تجاهل الرد القديم.", الشاشة: screenNow() };
+      }
+      // A confirmed cancellation also retires queued tools; don't let its turn redraw the route.
+      const cancelled = cancelledFlag;
+      adoptPlanFromReply(data);
+      if (!cancelled) {
         noteCallReply(data);
         if (data.proposal?.id && data.proposal?.candidate) {
           setReplanFeedback("");
@@ -1680,9 +1839,6 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
           : (data.intent === "search" || data.intent === "location") && Array.isArray(data.sources)
             ? data.sources.filter((source: AssistantSource) => source?.id && source?.name).slice(0, 5)
             : undefined;
-      } else if (data.itinerary) {
-        // A newer request is on its way; the plan changed all the same, so its approval state is kept true.
-        if (data.plan?.changedBy !== "visitor_command") planAwaitingRef.current = true;
       }
       await afterRender(!stale);
       realtimeCallRef.current?.markUi(performance.now() - receivedAt);
@@ -2024,26 +2180,54 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
     } finally { setClaimingOffer(false); }
   };
 
-  const resolveReplanProposal = async (decision: "accept" | "keep_current"): Promise<"applied" | "kept" | "stale" | "failed"> => {
+  const resolveReplanProposal = async (decision: "accept" | "keep_current"): Promise<"applied" | "kept" | "stale" | "failed" | "unknown"> => {
     if (!replanProposal || modeRef.current !== "durable" || replanBusy || replanInFlightRef.current) return "failed";
     // sendReplanDecision sets replanInFlightRef before its first await: a same-frame second tap returns "busy" and sends nothing.
+    const requestEpoch = planResponseEpochRef.current;
+    const keptItineraryId = replanProposal.baseItineraryId ?? itineraryIdRef.current;
     const pending = sendReplanDecision<Itinerary>(replanInFlightRef, durableRequest, eventSlug, replanProposal, decision);
     setReplanBusy(true);
     setReplanFeedback("");
     const outcome = await pending;
     setReplanBusy(false);
     if (outcome.kind === "busy") return "failed";
-    if (outcome.kind === "applied" || outcome.kind === "kept") {
-      if (outcome.nowMinute != null) {
+    if (outcome.kind === "failed") {
+      setReplanFeedback("تعذر حفظ اختيارك. حاول مرة أخرى.");
+      setMessages((messages) => [...messages, { role: "agent", text: "تعذر حفظ اختيارك، جرّب مرة ثانية." }]);
+      return "failed";
+    }
+    const replyPlan = outcome.kind === "applied" ? outcome.plan : outcome.kind === "stale" ? outcome.serverPlan : null;
+    // Force a read for keep as well as accept: the POST committed, but another request
+    // (including a cancellation in another tab) may have changed the active plan.
+    let reconciled = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, requestEpoch, () => true, durableRequest, eventSlug, replyPlan ?? {});
+    if (reconciled.kind === "superseded") {
+      // Do not use the first snapshot: a cancel may have committed during that GET.
+      // A fresh read can still confirm a decision when the epoch bump was only chat.
+      reconciled = await reconcilePlanCompletion<Itinerary>(planResponseEpochRef, planResponseEpochRef.current, () => true, durableRequest, eventSlug, replyPlan ?? {});
+    }
+    const verified = verifiedReplanOutcome(outcome, reconciled, keptItineraryId);
+    if (verified.kind === "superseded" || verified.kind === "unknown" || verified.kind === "unavailable") {
+      // The POST may have committed; without a current GET, do not say the choice failed.
+      proposalDialogRef.current?.close();
+      setReplanProposal(null);
+      setReplanFeedback("ما قدرت أتأكد من نتيجة اختيارك الآن. اطلب آخر تحديث للمسار.");
+      return "unknown";
+    }
+    // Flush the verified server plan before announcing it. A later unrelated chat epoch
+    // must not drop a queued update, while a later confirmed cancel still clears it.
+    if ((verified.kind === "applied" || verified.kind === "kept") && verified.plan) {
+      flushSync(() => syncServerPlan(verified.plan!));
+    } else if (reconciled.kind === "server") {
+      flushSync(() => syncServerPlan(reconciled.plan));
+    }
+    if (verified.kind === "applied" || verified.kind === "kept") {
+      if ((outcome.kind === "applied" || outcome.kind === "kept") && outcome.nowMinute != null) {
         const nowMinute = outcome.nowMinute;
         setState((previous) => previous ? { ...previous, now: nowMinute, nowText: fmt(nowMinute) } : previous);
       }
-      if (outcome.kind === "applied") {
-        itineraryIdRef.current = outcome.plan.itineraryId;
-        setState((previous) => previous ? applyReplanOutcome(previous, outcome) : previous);
+      if (verified.kind === "applied") {
         trackDurable(eventSlug, "replan_applied");
         setReplanFeedback("تم تطبيق الاقتراح وتحديث مسارك.");
-        // The server applied the change inside its transaction: this is the moment to confirm it on the call.
         if (voiceOpen) setCallStage({ kind: "saved" });
         if (replanProposal.incentive || visitorOffers) void refreshOffers();
         setMessages((messages) => [...messages, { role: "agent", text: "تم تطبيق الاقتراح وتحديث مسارك." }]);
@@ -2054,24 +2238,15 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
       }
       proposalDialogRef.current?.close();
       setReplanProposal(null);
-      return outcome.kind;
+      return verified.kind;
     }
-    if (outcome.kind === "stale") {
-      setReplanProposal(null);
-      proposalDialogRef.current?.close();
-      // Show the server's itinerary (it may have been applied in another tab or by a retry), not the stale one.
-      if (outcome.serverPlan) {
-        itineraryIdRef.current = outcome.serverPlan.itineraryId;
-        setState((previous) => previous ? applyReplanOutcome(previous, outcome) : previous);
-      }
-      setReplanFeedback("انتهت صلاحية الاقتراح أو تغيّرت الحالة الحية. مسارك الحالي محفوظ.");
-      setMessages((messages) => [...messages, { role: "agent", text: STALE_PROPOSAL_MESSAGE }]);
-      liveFingerprintRef.current = "";
-      return "stale";
-    }
-    setReplanFeedback("تعذر حفظ اختيارك. حاول مرة أخرى.");
-    setMessages((messages) => [...messages, { role: "agent", text: "تعذر حفظ اختيارك، جرّب مرة ثانية." }]);
-    return "failed";
+    // A successful but contradicting GET (or a refused proposal) wins over the POST body.
+    proposalDialogRef.current?.close();
+    setReplanProposal(null);
+    setReplanFeedback("تغيّر المسار الحالي؛ اطلب آخر تحديث قبل اتخاذ قرار جديد.");
+    setMessages((messages) => [...messages, { role: "agent", text: outcome.kind === "stale" ? STALE_PROPOSAL_MESSAGE : "تغيّر المسار الحالي؛ اطلب آخر تحديث قبل اتخاذ قرار جديد." }]);
+    liveFingerprintRef.current = "";
+    return "stale";
   };
 
   // A2UI buttons: directions/map/proposal run here in the app; add/choose go to the engine as A2UI actions.
@@ -2107,6 +2282,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
         note: outcome === "applied" ? "تم اعتماد الاقتراح وتحديث المسار"
           : outcome === "kept" ? "بقي المسار الحالي كما هو"
           : outcome === "stale" ? "انتهت صلاحية الاقتراح؛ المسار الحالي محفوظ. اعرض عليه نطلب اقتراحًا جديدًا"
+          : outcome === "unknown" ? "قد يكون الاختيار حُفظ، لكن تعذر التحقق من المسار الحالي؛ اطلب منه تحديث المسار قبل المحاولة مجددًا"
           : "تعذر حفظ القرار؛ اطلب منه يحاول من الشاشة",
       };
     },
@@ -2238,7 +2414,10 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
         try {
           const response = await durableRequest(`/api/v1/events/${encodeURIComponent(eventSlug)}/live`);
           const data = response.data ?? {};
-          if (disposed) return;
+          // Only disposal or a confirmed cancel retires this poll: an ordinary chat message also
+          // bumps the response epoch, and dropping an already-committed urgent closure (which the
+          // server applies immediately) would delay it a whole poll cycle.
+          if (disposed || cancelledPlanRef.current) return;
           failureCount = 0;
           setLiveStatus("live");
           const isOpen = data.clock?.isOpen !== false;
@@ -2271,7 +2450,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
             method: "POST",
             body: JSON.stringify({ reason: "live_update", decision: "preview", baseItineraryId: itineraryIdRef.current, baseLiveRevision: fingerprint }),
           });
-          if (disposed) return;
+          if (disposed || cancelledPlanRef.current) return;
           liveFingerprintRef.current = fingerprint;
           setReplanProposal((existing) => existing?.baseLiveRevision !== fingerprint ? null : existing);
           if (!replanned.data?.diff?.changed) return;
@@ -2759,7 +2938,7 @@ function VisitorGuide({ eventSlug: suppliedEventSlug, allowLegacyFallback: suppl
   const activityImage = (id: string) => eventCatalog?.activities.find((activity) => activity.id === id)?.image ?? null;
   const stopMenuActivity = stopMenuStop ? eventCatalog?.activities.find((activity) => activity.id === stopMenuStop.act_id) ?? null : null;
   const stopMenuZone = stopMenuStop ? eventCatalog?.zones.find((zone) => zone.id === stopMenuStop.zone)?.name ?? "" : "";
-  const lastPlanMessage = messages.reduce((last, message, index) => (message.plan?.length ? index : last), -1);
+  const lastPlanMessage = it?.stops.length ? messages.reduce((last, message, index) => (message.plan?.length ? index : last), -1) : -1;
   // The call screen's view for this render, built from the same state the other screens read.
   // What WANEES has said so far in this turn: the live call's running transcript, or how far the
   // browser voice has read. The screen follows it: the stop or card being named stands out.

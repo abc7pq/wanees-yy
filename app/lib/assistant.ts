@@ -10,6 +10,7 @@ import type { Location } from "../engine/types.ts";
 import { endMin } from "../engine/types.ts";
 import { contextActivityCandidates, type AssistantContext, type PendingStopChange } from "./assistant-context.ts";
 import { guardrailTopic } from "./agent-guardrails.ts";
+import { tooShortPlanMinutes, type ReplyLanguage } from "./visitor-understanding.ts";
 
 export type AgentIntent = "build" | "add" | "shorten" | "remove" | "swap" | "search" | "location" | "status" | "crowd" | "explain" | "help" | "chat" | "faq" | "profile" | "schedule" | "alternatives" | "rest" | "move" | "opportunity" | "compare" | "unknown";
 export type AgentTool = "build_itinerary" | "modify_itinerary" | "search_event_content" | "find_location" | "get_route" | "get_itinerary_status" | "get_crowd" | "explain_recommendation" | "handoff_to_operator" | "converse_with_guest" | "answer_venue_faq" | "update_visit_details" | "get_schedule" | "list_alternatives" | "reorder_itinerary" | "find_opportunities" | "compare_options" | null;
@@ -324,6 +325,74 @@ function normalize(value: string) {
 
 function containsAny(value: string, words: string[]) {
   return words.some((word) => value.includes(word));
+}
+
+export function shortPlanClarificationMinutes(text: string): number | null {
+  // Emergency dispatch precedes even an explicit impossible-time clarification.
+  return isMedicalDistress(text) || isLostChild(text) || guardrailTopic(text) ? null : tooShortPlanMinutes(text);
+}
+
+export function explicitPlanConstraintReply(language: ReplyLanguage, constraint: { cancelAll: true; hasActivePlan: boolean } | { minutes: number } | { cancelConfirm: true; hasActivePlan: boolean } | { cancelKept: true }): string {
+  if ("cancelConfirm" in constraint) {
+    if (!constraint.hasActivePlan) return language === "fr" ? "Vous n'avez aucun parcours actif à annuler."
+      : language === "ur" ? "منسوخ کرنے کے لیے آپ کا کوئی فعال منصوبہ نہیں ہے۔"
+      : language === "en" ? "You don't have an active plan to cancel." : "ما عندك جدول نشط ألغيْه.";
+    return language === "fr" ? "Voulez-vous annuler tout votre parcours ? Je ne pourrai pas le restaurer ensuite. Confirmez sur l'écran ou dites « oui »."
+      : language === "ur" ? "کیا آپ اپنا پورا منصوبہ منسوخ کرنا چاہتے ہیں؟ اس کے بعد میں اسے واپس نہیں کر سکوں گا۔ اسکرین پر تصدیق کریں یا « ہاں » کہیں۔"
+      : language === "en" ? "Cancel your whole plan? I can't restore its order afterwards. Confirm on the screen or say \"yes\"." : "تبغى ألغي جدولك كاملًا؟ ما أقدر أرجّع ترتيبه بعدها. أكّد من الشاشة أو قل «نعم».";
+  }
+  if ("cancelKept" in constraint) {
+    return language === "fr" ? "Parfait, je garde votre parcours tel quel."
+      : language === "ur" ? "ٹھیک ہے، میں آپ کا منصوبہ ایسا ہی رکھتا ہوں۔"
+      : language === "en" ? "Alright, I'm keeping your plan as it is." : "أبشر، خلّيت جدولك مثل ما هو.";
+  }
+  if ("cancelAll" in constraint) {
+    if (!constraint.hasActivePlan) return language === "fr" ? "Vous n'avez aucun parcours actif à annuler."
+      : language === "ur" ? "منسوخ کرنے کے لیے آپ کا کوئی فعال منصوبہ نہیں ہے۔"
+      : language === "en" ? "You don't have an active plan to cancel." : "ما عندك جدول نشط ألغيْه.";
+    return language === "fr" ? "J'ai annulé tout votre parcours. Vous n'avez plus d'étapes actives."
+      : language === "ur" ? "آپ کا پورا منصوبہ منسوخ کر دیا ہے۔ اب کوئی فعال پڑاؤ نہیں ہے۔"
+      : language === "en" ? "I cancelled your whole plan. You have no active stops now." : "لغيت جدولك كاملًا، وما عندك أي محطة نشطة الآن.";
+  }
+  const { minutes } = constraint;
+  return language === "fr" ? `${minutes} minutes ne suffisent pas pour un parcours à plusieurs étapes. Je n'ai pas modifié votre parcours actuel ; demandez plutôt une activité à proximité.`
+    : language === "ur" ? `${minutes} منٹ متعدد پڑاؤ والے منصوبے کے لیے کافی نہیں ہیں۔ آپ کا موجودہ منصوبہ تبدیل نہیں کیا؛ اس کے بجائے قریب کی کسی سرگرمی کے بارے میں پوچھیں۔`
+    : language === "en" ? `${minutes} minutes isn't enough for a multi-stop plan. I haven't changed your current plan; ask for one nearby activity instead.`
+      : `${minutes} دقايق ما تكفي جدول محطات. ما غيّرت مسارك الحالي؛ أقدر أدلك على نشاط قريب بدلًا منه.`;
+}
+
+export function isCancelEntirePlanMessage(text: string) {
+  // Clauses keep their boundaries: «خلاص ألغِ الجدول كله، ما أبي أي محطة» is a command clause plus a
+  // reinforcing clause, while a qualifier inside one clause («أي محطة غالية») is a constrained
+  // removal, not cancel-all. Archiving is destructive, so every pattern fails closed.
+  const normalized = normalizeArabicText(text);
+  const clauses = text.split(/[،,؛;.!?؟]/).map((part) => part.trim()).filter(Boolean);
+  // A condition or exception in ANY clause changes the meaning of an earlier imperative.
+  // Likewise a later «لا، انتظر» retracts it. Never archive on a question.
+  if (/[؟?]/.test(text) || /(?:^| )(?:اذا|لو|الا|ما عدا|if|unless|except|in case)(?: |$)/.test(normalized)
+    || clauses.some((part) => /^(?:لا|no|wait|انتظر|بس لا)(?: |$)/.test(normalizeArabicText(part)))) return false;
+  // Every clause must independently be an unqualified cancel command. A later exception,
+  // retraction, or informational clause vetoes an earlier imperative rather than being ignored.
+  return clauses.length > 0 && clauses.every(isCancelCommandClause);
+}
+
+function isCancelCommandClause(clause: string) {
+  const command = normalizeArabicText(clause);
+  // Questions (including polite requests and conditionals) and negations never cancel.
+  if (/^(?:كيف|هل|ليش|لماذا|متي|وش|وين|لم|why|how|what|when|where|can i|can you|could you|would you|will you|should i)(?: |$)/.test(command)) return false;
+  if (/(?:^| )(?:لا|ما ابي|ما ابغي|ما اريد|don'?t(?: want to)?|do not(?: want to)?|not|never) (?:الغ|الغي|تلغي|تحذف|احذف|امسح|شيل|cancel|delete|remove)(?: |$)/.test(command)) return false;
+  if (/(?:^| )(?:اول|اخر|ثاني|ثالث|الاولي|الاخيره) محطه(?: |$)/.test(command)) return false;
+  // The verb must target the plan itself, and the object must end its clause: any trailing word is
+  // a qualifier («كل المحطات المزدحمة») or a condition, never the destructive whole-plan archive.
+  const verb = "(?:الغ|الغي|احذف|امسح|شيل|cancel|delete|remove)";
+  const prefix = "(?:(?:خلاص|لو سمحت|رجاء|please) )?";
+  const polite = "(?: (?:بس|فقط|الان|رجاء|please|now))?";
+  return new RegExp(`^${prefix}${verb} (?:ال)?(?:جدول|جدولي|مسار|مساري|جوله|جولتي|خطه|خطتي)(?: (?:كله|كامل|بالكامل|كليا))?${polite}$`).test(command)
+    || new RegExp(`^${prefix}${verb} (?:كل|جميع) (?:ال)?محطات${polite}$`).test(command)
+    || /^(?:(?:please) )?(?:cancel|delete|remove) (?:the |my )?(?:whole|entire) plan(?: (?:now|please|at all))?$/.test(command)
+    || /^(?:(?:please) )?(?:cancel|delete|remove) all stops(?: (?:now|please))?$/.test(command)
+    || /^(?:ما ابي|ما ابغي|ما اريد) (?:اي|ولا) محطه(?: (?:في مساري|في الجدول|في المسار|في جولتي))?$/.test(command)
+    || /^(?:i )?don'?t want (?:any|no) stops?(?: (?:in my (?:plan|route|itinerary)|in the plan|at all))?$/.test(command);
 }
 
 /**

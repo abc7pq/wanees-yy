@@ -346,6 +346,10 @@ jobs:
       # own calibration, walkways, content and tags (app/data/sample_festival.json).
       - name: Run the visitor flow on every event
         run: npm run test:any-event -- http://127.0.0.1:3100 boulevard-world-demo sample-festival
+      - name: Reject impossible plans and cancel whole itineraries on both events
+        run: |
+          node scripts/assistant-short-cancel-smoke.mjs http://127.0.0.1:3100 boulevard-world-demo
+          node scripts/assistant-short-cancel-smoke.mjs http://127.0.0.1:3100 sample-festival
       - name: Run agent contract on the sample festival
         run: npm run test:agent-contract
         env:

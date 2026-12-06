@@ -12,6 +12,7 @@ import { resolveVisitWindow, visitNowMinute } from "@/lib/visitor-profile";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import { jsonData, jsonError as contractError } from "@/lib/api-response";
 import { abandonIdempotency, beginIdempotency, completeIdempotency, idempotencyErrorResponse, replayIdempotentResponse } from "@/lib/idempotency";
+import { claimPlanEpoch, PlanChangedError } from "@/lib/plan-epoch";
 import { selectIncentive, toIncentiveDisplay } from "@/lib/incentives/selector";
 import type { IncentiveDisplay, IncentiveDomain, IncentiveTrigger } from "@/lib/incentives/types";
 import { logAgent, type AgentLogInput } from "@/lib/agent-log";
@@ -233,7 +234,21 @@ export async function POST(request: Request, context: Context) {
     scope: "itinerary.replan",
     payload: parsed.data,
   });
-  if (idempotency.kind === "replay") return replayIdempotentResponse(request, idempotency.body, idempotency.statusCode);
+  if (idempotency.kind === "replay") {
+    // A replayed replan result is a transport retry, not permission to re-show an old
+    // route or a proposal that was cancelled, replaced, accepted or dismissed meanwhile.
+    const replayData = idempotency.body.data as { itineraryId?: unknown; proposalId?: unknown; mode?: unknown } | null;
+    if (replayData?.itineraryId !== latest.id) {
+      return contractError(request, "PLAN_CHANGED", "تغيّر جدولك منذ الطلب السابق؛ اطلب اقتراحًا جديدًا.", 409);
+    }
+    if (replayData?.mode === "PROPOSED" && typeof replayData.proposalId === "string") {
+      const proposalStillPending = await prisma.itinerary.findFirst({
+        where: { id: replayData.proposalId, ...baseWhere, status: "proposed", OR: [{ proposalExpiresAt: null }, { proposalExpiresAt: { gt: new Date() } }] }, select: { id: true },
+      });
+      if (!proposalStillPending) return contractError(request, "PLAN_CHANGED", "انتهى الاقتراح السابق؛ اطلب اقتراحًا جديدًا.", 409);
+    }
+    return replayIdempotentResponse(request, idempotency.body, idempotency.statusCode);
+  }
   const idempotencyFailure = idempotencyErrorResponse(request, idempotency);
   if (idempotencyFailure) return idempotencyFailure;
   const idempotencyRecordId = idempotency.kind === "proceed" ? idempotency.recordId : null;
@@ -274,18 +289,31 @@ export async function POST(request: Request, context: Context) {
     const candidate = storedPlan(proposal as unknown as StoredItinerary, catalogResult, profile);
     const diff = diffItinerary(before, candidate);
     if (parsed.data.decision === "keep_current") {
-      const dismissed = await prisma.itinerary.updateMany({
-        where: { id: proposal.id, ...baseWhere, status: "proposed" },
-        data: { status: "dismissed", decisionAt: new Date() },
-      });
-      if (!dismissed.count) return fail("PROPOSAL_STALE", "هذا الاقتراح لم يعد متاحًا.", 409);
-      await prisma.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
+      const stale = new Error("proposal became stale during dismissal");
+      try {
+        await prisma.$transaction(async (tx) => {
+          if (!await claimPlanEpoch(tx, session.id, session.planGeneration)) throw new PlanChangedError();
+          const dismissed = await tx.itinerary.updateMany({
+            where: { id: proposal.id, ...baseWhere, status: "proposed" },
+            data: { status: "dismissed", decisionAt: new Date() },
+          });
+          if (!dismissed.count) throw stale;
+          await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
+        });
+      } catch (error) {
+        if (error instanceof PlanChangedError) return fail("PLAN_CHANGED", "تغيّر جدولك أثناء رفض الاقتراح. حدّث المسار وحاول ثانية.", 409);
+        if (error === stale) return fail("PROPOSAL_STALE", "هذا الاقتراح لم يعد متاحًا.", 409);
+        throw error;
+      }
       return sendReplanResponse(request, { mode: "DISMISSED", itineraryId: latest.id, proposalId: proposal.id, itinerary: before, candidateItinerary: null, diff, nowMinute, clock }, { persistence: "postgresql", catalogVersionId: session.catalogVersionId }, idempotencyRecordId);
     }
 
     const stale = new Error("proposal became stale during acceptance");
     try {
       await prisma.$transaction(async (tx) => {
+        // Claim the session before touching proposal/base rows so cancel and accept have the
+        // same lock order; an accepted proposal cannot re-activate a plan after cancellation.
+        if (!await claimPlanEpoch(tx, session.id, session.planGeneration)) throw new PlanChangedError();
         const base = await tx.itinerary.updateMany({
           where: { ...baseWhere, id: latest.id, status: "active" },
           data: { status: "superseded" },
@@ -302,6 +330,7 @@ export async function POST(request: Request, context: Context) {
         await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: decidedAt } });
       });
     } catch (error) {
+      if (error instanceof PlanChangedError) return fail("PLAN_CHANGED", "تغيّر جدولك أثناء قبول الاقتراح. حدّث المسار وحاول ثانية.", 409);
       if (error !== stale) throw error;
       return fail("PROPOSAL_STALE", "تغير المسار أو حالة الموقع أثناء قبول الاقتراح. اطلب اقتراحًا جديدًا.", 409);
     }
@@ -355,8 +384,14 @@ export async function POST(request: Request, context: Context) {
   }
 
   const base = new Date();
-  const stored = await prisma.$transaction(async (tx) => {
-    const nextItinerary = await tx.itinerary.create({
+  let stored;
+  try {
+    stored = await prisma.$transaction(async (tx) => {
+      // V9.5: a live-update proposal is created only against the plan epoch observed when the
+      // request started, so it cannot revive a visit the visitor cancelled meanwhile.
+      const claimed = await claimPlanEpoch(tx, session.id, session.planGeneration);
+      if (!claimed) throw new PlanChangedError();
+      const nextItinerary = await tx.itinerary.create({
       data: {
         sessionId: session.id,
         eventId: session.eventId,
@@ -391,7 +426,14 @@ export async function POST(request: Request, context: Context) {
     }
     await tx.visitorSession.update({ where: { id: session.id }, data: { lastSeenAt: new Date() } });
     return nextItinerary;
-  });
+    });
+  } catch (error) {
+    // V9.5: the visitor cancelled while this proposal was being computed — nothing is persisted.
+    if (error instanceof PlanChangedError) {
+      return fail("PLAN_CHANGED", "تغيّرت حالة خطتك أثناء إعادة التخطيط؛ ما حفظت شيئًا. اطلبها من جديد بعد قليل.", 409);
+    }
+    throw error;
+  }
   const candidate = storedPlan(stored as unknown as StoredItinerary, catalogResult, profile);
   const mode = urgent ? "APPLIED" : "PROPOSED";
   return sendReplanResponse(request, { mode, itineraryId: urgent ? stored.id : latest.id, proposalId: urgent ? null : stored.id, itinerary: urgent ? candidate : before, candidateItinerary: candidate, diff, incentive, nowMinute, clock, proposal: urgent ? null : { baseItineraryId: stored.baseItineraryId, baseLiveRevision: stored.baseLiveRevision, proposalExpiresAt: stored.proposalExpiresAt?.toISOString() ?? null }, live: { liveRevision: live.liveRevision, eventUpdateIds: live.updateIds, snapshotCount: live.snapshotCount } }, { persistence: "postgresql", catalogVersionId: session.catalogVersionId, changed: true }, idempotencyRecordId);

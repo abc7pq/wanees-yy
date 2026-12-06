@@ -220,6 +220,23 @@ function detectBudget(text: string): { sar: number | null; level: BudgetLevel | 
   return { sar: null, level: null };
 }
 
+export function tooShortPlanMinutes(message: string): number | null {
+  if (!asksForPlan(message)) return null;
+  const text = norm(message);
+  // Any stated hour makes the visit at least 60 minutes, so a compound duration
+  // («ساعة و 10 دقايق») is never a too-short request.
+  if (/(?:^| )(?:ساعه|ساعات|ساعتين|hour|hours|hrs?)(?: |$)/.test(text)) return null;
+  // «دقيقتين»: the dual worded form of two minutes, with no number for the pattern below.
+  if (/(?:^| )دقيقتين(?: |$)/.test(text)) return 2;
+  const match = text.match(/(?:^| )(\d{1,2}|[^\s-]+)\s*-?\s*(?:دقيقه|دقايق|دقائق|minutes?|mins?)(?: |$)/);
+  if (!match) return null;
+  // «بعد 10 دقايق» / "starting in 10 minutes": when to begin, not how long.
+  const before = match.index ? text.slice(0, match.index).trim().split(/\s+/).at(-1) : undefined;
+  if (before && /^(?:بعد|after|in|starting)$/i.test(before)) return null;
+  const minutes = NUMBER_WORDS[match[1]] ?? Number(match[1]);
+  return Number.isFinite(minutes) && minutes >= 1 && minutes < 15 ? minutes : null;
+}
+
 function detectTime(text: string): { minutes: number | null; untilClosing: boolean } {
   if (has(text, / (لين يسكرون|لين يقفلون|لين الاغلاق|لين نهايه اليوم|طول الليل|الليل كله|until closing|till closing|all night) /)) return { minutes: null, untilClosing: true };
   if (has(text, / (نص ساعه|half an hour|30 minutes|30 mins) /)) return { minutes: 30, untilClosing: false };
